@@ -1,0 +1,1419 @@
+/*****************************************************************************************
+ *  — Recurring Task Tracking, Pending Reports & Escalation Automation
+ *  Google Sheets + Google Apps Script prototype
+ *
+ *  INSTALL (5 minutes)
+ *   1. Create a blank Google Sheet → Extensions ▸ Apps Script.
+ *   2. Replace the contents of Code.gs with this file. (Optional: Project Settings ▸ tick
+ *      "Show appsscript.json" and paste the supplied appsscript.json.)
+ *   3. Select the function  setup  in the toolbar ▸ Run ▸ authorise.
+ *      setup() builds every sheet, loads demo data, installs the triggers and runs once.
+ *   4. Reload the spreadsheet → use the "⚙ Comp Ops" menu.
+ *
+ *  CLOCK
+ *   The system runs on the REAL clock (Asia/Kolkata) by default. A simulated clock is
+ *   available from ⚙ Comp Ops ▸ Simulated clock for demos; the automated test suite uses it
+ *   internally and switches back to the real clock when it finishes.
+ *
+ *  DESIGN IN ONE PARAGRAPH
+ *   Task_Master holds the recurring rules. The engine turns every rule into one row per
+ *   occurrence in Cycles (unique Cycle ID = TaskID + nominal due date ⇒ duplicates are
+ *   impossible). Each employee works ONLY in their own "My Tasks - <name>" tab: typing a
+ *   Ticket ID (portal task) or a 1-line summary (daily WhatsApp update) in the yellow column
+ *   is the single completion action. An installable onEdit trigger validates it, stamps
+ *   who/when, closes the cycle and immediately schedules the next one. A 30-minute
+ *   time-driven trigger refreshes statuses, sends the same-day manager alert (L1), checks
+ *   manager acknowledgement and escalates to leadership (L2). Every email is keyed
+ *   (Cycle ID | Stage) in Alert_Log, so re-running never re-sends.
+ *****************************************************************************************/
+
+// ─────────────────────────────── CONSTANTS ───────────────────────────────
+const SH = {
+  HOWTO: 'How_To_Use', DASH: 'Manager_Dashboard', TASKS: 'Task_Master', EMP: 'Employees',
+  CONFIG: 'Config', HOL: 'Holidays', CYCLES: 'Cycles', ALERTS: 'Alert_Log',
+  ACT: 'Activity_Log', TESTS: 'Test_Log'
+};
+const EMP_TAB_PREFIX = 'My Tasks - ';
+const ST = {
+  UPCOMING: 'Upcoming', DUE: 'Due Today', OVERDUE: 'Overdue', ESCALATED: 'Escalated',
+  DONE: 'Completed', LATE: 'Completed (Late)', MISSED: 'Missed'
+};
+const CLOSED = [ST.DONE, ST.LATE, ST.MISSED];
+const PROOF = { TICKET: 'TICKET', DAILY: 'DAILY_UPDATE' };
+const STATUS_COLORS = {
+  'Upcoming': '#eeeeee', 'Due Today': '#fce5cd', 'Overdue': '#f4cccc', 'Escalated': '#ea9999',
+  'Completed': '#d9ead3', 'Completed (Late)': '#fff2cc', 'Missed': '#e6b8af'
+};
+const MANAGER_ACTIONS = [
+  'Reminded employee – will complete today',
+  'Employee unavailable – task reassigned',
+  'Blocked – portal / system issue',
+  'Deadline extended (reason in note)',
+  'Other (see note)'
+];
+const VIEW_TAG = 'CompOps view';
+const DATA_TAG = 'CompOps data';
+
+/** [key, default, description] — Config sheet is created from this list. */
+const CONFIG_DEFAULTS = [
+  ['MANAGER_NAME', 'Ops Manager', 'Name used in emails and on acknowledgements'],
+  ['MANAGER_EMAIL', '', 'Receives the same-day pending-task alert (L1)'],
+  ['LEADERSHIP_EMAILS', '', 'Comma-separated. Receives escalations (L2). Manager is cc’d'],
+  ['TIMEZONE', 'Asia/Kolkata', 'Every date/time rule is evaluated in this time zone'],
+  ['WEEKLY_OFF', 'Sun', 'Non-working weekdays, comma-separated (e.g. "Sat,Sun")'],
+  ['WORK_START', '10:00', 'Working hours start – SLA clocks only run in working hours'],
+  ['WORK_END', '19:00', 'Working hours end'],
+  ['REMINDER_BEFORE_MIN', '120', 'Employee gets a reminder X minutes before the due time (0 = off)'],
+  ['L1_GRACE_MIN', '30', 'Manager alert goes X minutes after the due time – same day'],
+  ['ACK_SLA_WORK_HOURS', '4', 'Manager must acknowledge within X working hours of the alert, else escalate'],
+  ['RESOLVE_SLA_WORK_HOURS', '9', 'Task must be done within X working hours after its due time, else escalate (9 = one working day)'],
+  ['LOOKAHEAD_DAYS', '3', 'A task appears in “Action needed” X days before its due date (can be completed early)'],
+  ['RECURRENCE_ANCHOR', 'SCHEDULE', 'SCHEDULE: next due = previous due + interval (no drift). COMPLETION: completion date + interval'],
+  ['TICKET_REGEX', '^([A-Z]{2,10}-?)?[0-9]{3,12}$', 'Valid Ticket ID pattern (checked after upper-casing, spaces removed)'],
+  ['DAILY_MIN_CHARS', '10', 'Minimum length of a completion message (daily-update summary, or a message instead of a Ticket ID on portal tasks)'],
+  ['EMAIL_MODE', 'LIVE', 'LIVE = really send emails. LOG_ONLY = only write to Alert_Log'],
+  ['SEND_EMPLOYEE_EMAILS', 'TRUE', 'Send due-soon reminders and overdue notices to employees'],
+  ['SEND_CLOSURE_NOTICE', 'TRUE', 'Tell the manager (and leadership if escalated) when an alerted task is finally completed'],
+  ['TEST_MODE', 'FALSE', 'FALSE (default) = real clock. TRUE = system uses TEST_NOW as "now" (demo / time travel only)'],
+  ['TEST_NOW', '', 'Simulated current time, format yyyy-MM-dd HH:mm – only used when TEST_MODE = TRUE (use the ⚙ Comp Ops ▸ Simulated clock menu)']
+];
+
+/** Cycles columns: [key, header]. Order = column order. */
+const CF = [
+  ['id', 'Cycle ID'], ['taskId', 'Task ID'], ['taskName', 'Task Name'], ['employee', 'Employee'],
+  ['email', 'Employee Email'], ['freq', 'Frequency'], ['proofType', 'Proof Type'], ['cycleNo', 'Cycle #'],
+  ['anchor', 'Nominal Due (anchor)'], ['dueDate', 'Due Date'], ['dueAt', 'Due At'], ['status', 'Status'],
+  ['proof', 'Ticket ID / Update'], ['proofLink', 'Proof Link'], ['completedBy', 'Completed By'],
+  ['editedBy', 'Edited By (Google account)'], ['completedAt', 'Completed At'], ['onTime', 'On Time?'],
+  ['reminderAt', 'Employee Reminder At'], ['l1At', 'Manager Alert (L1) At'], ['ackDeadline', 'Ack Deadline'],
+  ['resolveDeadline', 'Resolve Deadline'], ['acked', 'Mgr Acknowledged'], ['ackAction', 'Mgr Action'],
+  ['ackNote', 'Mgr Note'], ['ackAt', 'Mgr Ack At'], ['ackBy', 'Mgr Ack By'],
+  ['escalatedAt', 'Leadership Escalation (L2) At'], ['escReason', 'Escalation Reason'],
+  ['closureAt', 'Closure Notice At'], ['createdAt', 'Created At'], ['updatedAt', 'Last Updated']
+];
+const TF = [
+  ['id', 'Task ID'], ['name', 'Task Name'], ['employee', 'Assigned To'], ['every', 'Repeat Every (days)'],
+  ['proofType', 'Proof Type'], ['proofHint', 'Proof Instruction'], ['start', 'First Due Date'],
+  ['dueTime', 'Due Time (HH:mm)'], ['active', 'Active'], ['notes', 'Notes']
+];
+const EF = [['name', 'Employee'], ['email', 'Email'], ['tab', 'My Tasks Tab']];
+const ALERT_HEADERS = ['Real Time', 'Effective Time', 'Alert Key', 'Stage', 'Cycle ID', 'Employee', 'Task', 'To', 'CC', 'Subject', 'Delivery'];
+const ACT_HEADERS = ['Real Time', 'Effective Time', 'Event', 'Cycle ID', 'Employee', 'Task', 'Details', 'Google Account'];
+const TEST_HEADERS = ['Run At', 'Test #', 'Check', 'Simulated Time', 'Expected', 'Actual', 'Result'];
+
+// ─────────────────────────────── MENU & TRIGGER ENTRY POINTS ───────────────────────────────
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('⚙ Comp Ops')
+    .addItem('▶ Run automation now', 'menuRunNow')
+    .addItem('🔄 Refresh all views', 'menuRefreshViews')
+    .addSeparator()
+    .addSubMenu(ui.createMenu('🕒 Simulated clock (demo)')
+      .addItem('Set simulated time…', 'menuSetTime')
+      .addItem('+1 hour and run', 'menuPlusHour')
+      .addItem('Next working day 09:00 and run', 'menuNextDay')
+      .addItem('Switch back to the real clock', 'menuRealClock'))
+    .addSubMenu(ui.createMenu('🧪 Tests')
+      .addItem('Run automated test suite (Tests 1–8)', 'runSelfTest')
+      .addItem('Test 8: run automation 3× and compare', 'menuIdempotencyCheck'))
+    .addSeparator()
+    .addItem('♻ Reset demo data', 'menuResetDemo')
+    .addItem('🛠 Setup / repair (safe to re-run)', 'setup')
+    .addItem('⏰ Re-install triggers', 'installTriggers')
+    .addToUi();
+}
+
+/** Installable onEdit trigger target. (Deliberately NOT named onEdit, so it never double-fires as a simple trigger.) */
+function onEditHandler(e) {
+  if (!e || !e.range) return;
+  const name = e.range.getSheet().getName();
+  if (name.indexOf(EMP_TAB_PREFIX) !== 0 && name !== SH.DASH) return;   // ignore all other sheets fast
+  withLock_(() => handleEditCore_(e));
+}
+
+/** Time-driven trigger target (every 30 minutes). */
+function scheduledRun() {
+  withLock_(() => coreAutomation_({ source: 'scheduled' }));
+}
+
+function menuRunNow() { withLock_(() => { coreAutomation_({ source: 'menu', force: true }); toast_('Automation run complete.'); }); }
+function menuRefreshViews() { withLock_(() => { rebuildAllViews_(loadCtx_(), true); toast_('Views refreshed.'); }); }
+
+function menuSetTime() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('Simulated clock', 'Enter the simulated current time (yyyy-MM-dd HH:mm):', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const v = r.getResponseText().trim();
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(v)) { ui.alert('Format must be yyyy-MM-dd HH:mm'); return; }
+  setSimNow_(v);
+  withLock_(() => { coreAutomation_({ source: 'menu', force: true }); toast_('Clock set to ' + v + ' and automation run.'); });
+}
+function menuPlusHour() {
+  const ctx = loadCtx_();
+  const v = Utilities.formatDate(new Date(ctx.now.getTime() + 3600000), ctx.tz, 'yyyy-MM-dd HH:mm');
+  setSimNow_(v);
+  withLock_(() => { coreAutomation_({ source: 'menu', force: true }); toast_('Clock → ' + v); });
+}
+function menuNextDay() {
+  const ctx = loadCtx_();
+  const v = nextWorkingDay_(ctx, addDays_(ctx.today, 1)) + ' 09:00';
+  setSimNow_(v);
+  withLock_(() => { coreAutomation_({ source: 'menu', force: true }); toast_('Clock → ' + v); });
+}
+function menuRealClock() {
+  setRealClock_(SpreadsheetApp.getActiveSpreadsheet());
+  withLock_(() => { coreAutomation_({ source: 'menu', force: true }); toast_('Using the real clock now.'); });
+}
+function menuResetDemo() {
+  const ui = ui_();
+  if (ui && ui.alert('Reset demo data?', 'Clears Cycles, Alert_Log, Activity_Log and Test_Log and re-seeds Task_Master with the demo tasks. The system stays on the REAL clock; the demo tasks are scheduled from the next working slot so nothing is overdue straight away.', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  withLock_(() => { resetDemoCore_(); coreAutomation_({ source: 'reset', force: true }); toast_('Demo data reset (real clock).'); });
+}
+
+// ─────────────────────────────── SETUP ───────────────────────────────
+/** One-click, idempotent installer: creates/repairs sheets, seeds demo data, installs triggers, runs once. */
+function setup() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss.setSpreadsheetTimeZone('Asia/Kolkata');
+  const owner = safeOwnerEmail_();
+
+  // Config (adds missing keys only – never overwrites your values)
+  const cfgSh = ensureSheet_(ss, SH.CONFIG, ['Key', 'Value', 'Description']);
+  cfgSh.getRange(1, 2, cfgSh.getMaxRows(), 1).setNumberFormat('@');
+  const existing = cfgSh.getLastRow() > 1 ? cfgSh.getRange(2, 1, cfgSh.getLastRow() - 1, 1).getValues().map(r => String(r[0]).trim()) : [];
+  const add = [];
+  CONFIG_DEFAULTS.forEach(([k, v, d]) => {
+    if (existing.indexOf(k) >= 0) return;
+    let val = v;
+    if (k === 'MANAGER_EMAIL') val = alias_(owner, 'manager');
+    if (k === 'LEADERSHIP_EMAILS') val = alias_(owner, 'leadership');
+    add.push([k, val, d]);
+  });
+  if (add.length) cfgSh.getRange(cfgSh.getLastRow() + 1, 1, add.length, 3).setValues(add);
+  cfgSh.setColumnWidth(1, 210); cfgSh.setColumnWidth(2, 260); cfgSh.setColumnWidth(3, 620);
+
+  // Employees
+  const empSh = ensureSheet_(ss, SH.EMP, EF.map(f => f[1]));
+  if (empSh.getLastRow() < 2) {
+    const rows = ['A', 'B', 'C', 'D'].map(x => ['Employee ' + x, alias_(owner, 'emp' + x.toLowerCase()), EMP_TAB_PREFIX + 'Employee ' + x]);
+    empSh.getRange(2, 1, rows.length, 3).setValues(rows);
+  }
+  empSh.setColumnWidths(1, 3, 230);
+
+  // Holidays
+  const holSh = ensureSheet_(ss, SH.HOL, ['Date', 'Holiday']);
+  if (holSh.getLastRow() < 2) {
+    const hols = [
+      [new Date(2027, 0, 1), 'New Year’s Day'],
+      [new Date(2027, 0, 26), 'Republic Day'],
+      [new Date(2027, 7, 15), 'Independence Day'],
+      [new Date(2027, 9, 2), 'Gandhi Jayanti']
+    ];
+    holSh.getRange(2, 1, hols.length, 2).setValues(hols);
+  }
+  holSh.getRange(2, 1, holSh.getMaxRows() - 1, 1).setNumberFormat('dd-mmm-yyyy');
+
+  // Task master
+  const tSh = ensureSheet_(ss, SH.TASKS, TF.map(f => f[1]));
+  formatTaskMaster_(ss, tSh);
+
+  // Data & log sheets
+  const cSh = ensureSheet_(ss, SH.CYCLES, CF.map(f => f[1]));
+  formatCycles_(cSh);
+  ensureSheet_(ss, SH.ALERTS, ALERT_HEADERS);
+  ensureSheet_(ss, SH.ACT, ACT_HEADERS);
+  ensureSheet_(ss, SH.TESTS, TEST_HEADERS);
+  [SH.CYCLES, SH.ALERTS, SH.ACT, SH.TESTS].forEach(n => protectData_(ss.getSheetByName(n)));
+  ensureSheet_(ss, SH.DASH, null);
+  writeHowTo_(ss);
+
+  // Demo data the first time
+  const hasTasks = tSh.getLastRow() > 1 && tSh.getRange(2, 1, tSh.getLastRow() - 1, 1).getValues().some(r => String(r[0]).trim() !== '');
+  if (!hasTasks) resetDemoCore_();
+
+  installTriggers();
+  coreAutomation_({ source: 'setup', force: true });
+  orderSheets_(ss);
+  const d = ss.getSheetByName('Sheet1'); if (d && d.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(d);
+  toast_('Setup complete (real clock). Reload the sheet to see the ⚙ Comp Ops menu.');
+}
+
+/** Creates the two installable triggers. Deletes our old ones first, so it can be re-run without creating duplicates. */
+function installTriggers() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ours = ['onEditHandler', 'scheduledRun'];
+  ScriptApp.getProjectTriggers().forEach(t => { if (ours.indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('onEditHandler').forSpreadsheet(ss).onEdit().create();
+  ScriptApp.newTrigger('scheduledRun').timeBased().everyMinutes(30).create();
+  toast_('Triggers installed: onEditHandler (on edit) + scheduledRun (every 30 min).');
+}
+
+/**
+ * Clears data/log sheets, re-seeds the demo tasks and puts the system on the REAL clock.
+ * Demo day D = the first day (today if work has not started yet, otherwise tomorrow onwards)
+ * where D and D+1 are both working days – so on the real clock nothing is overdue at setup time,
+ * and the 2-day scenario used by the test suite still works.
+ * opts.keepTests = true keeps Test_Log (used at the end of the self-test).
+ */
+function resetDemoCore_(opts) {
+  opts = opts || {};
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const clear = [SH.CYCLES, SH.ALERTS, SH.ACT].concat(opts.keepTests ? [] : [SH.TESTS]);
+  clear.forEach(n => {
+    const sh = ss.getSheetByName(n);
+    if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
+  });
+  setRealClock_(ss);
+  const ctx = loadCtx_({ skipCycles: true });
+  const realNowHM = Utilities.formatDate(new Date(), ctx.tz, 'HH:mm');
+  let D = ctx.realToday;
+  if (realNowHM >= ctx.cfg.WORK_START_HM) D = addDays_(D, 1);   // working day already started → start the demo tomorrow
+  for (let i = 0; i < 30; i++) { if (isWorkingDay_(ctx, D) && isWorkingDay_(ctx, addDays_(D, 1))) break; D = addDays_(D, 1); }
+  const day = k => dayStart_(ctx, k);
+  const rows = [
+    ['T001', 'Daily Operations Update', 'Employee A', 1, PROOF.DAILY, 'Post the daily ops update in the Ops WhatsApp group, then paste a 1-line summary of it here', day(D), '11:00', true, 'Daily, working days only'],
+    ['T002', 'Portal Task A', 'Employee B', 7, PROOF.TICKET, 'Create/update the ticket on the portal, then enter its Ticket ID (e.g. TKT-10021) – or a short message of what was done', day(D), '17:00', true, 'Every 7 days'],
+    ['T003', 'Portal Task B', 'Employee C', 15, PROOF.TICKET, 'Create/update the ticket on the portal, then enter its Ticket ID – or a short message of what was done', day(D), '17:00', true, 'Every 15 days'],
+    ['T004', 'Portal Task C', 'Employee D', 30, PROOF.TICKET, 'Create/update the ticket on the portal, then enter its Ticket ID – or a short message of what was done', day(D), '17:00', true, 'Every 30 days'],
+    ['T005', 'Portal Task D (extra test case)', 'Employee B', 15, PROOF.TICKET, 'Create/update the ticket on the portal, then enter its Ticket ID – or a short message of what was done', day(addDays_(D, 3)), '17:00', true, 'Extra case: shows an UPCOMING task + 2 tasks for one person']
+  ];
+  const tSh = ss.getSheetByName(SH.TASKS);
+  if (tSh.getLastRow() > 1) tSh.getRange(2, 1, tSh.getLastRow() - 1, TF.length).clearContent();
+  tSh.getRange(2, 8, rows.length, 1).setNumberFormat('@');
+  tSh.getRange(2, 1, rows.length, TF.length).setValues(rows);
+  clearViewSignatures_();
+  return D;
+}
+
+// ─────────────────────────────── CORE ENGINE ───────────────────────────────
+/** The full automation pass. Safe to run any number of times. */
+function coreAutomation_(opts) {
+  opts = opts || {};
+  const ctx = loadCtx_();
+  generateCycles_(ctx);
+  refreshStatuses_(ctx); flush_(ctx);
+  processSLA_(ctx);
+  closeMissedDaily_(ctx);
+  refreshStatuses_(ctx); flush_(ctx);
+  if (opts.views !== 'none') rebuildAllViews_(ctx, !!opts.force);
+  if (ctx.changes > 0 || opts.source !== 'scheduled') activity_(ctx, 'RUN', null, (opts.source || 'manual') + ' run – ' + ctx.changes + ' change(s)');
+  flushLogs_(ctx);
+  return ctx;
+}
+
+function generateCycles_(ctx) {
+  ctx.tasks.forEach(t => {
+    if (!t.active) return;
+    if (t.every === 1) {
+      if (isWorkingDay_(ctx, ctx.today) && ctx.today >= t.startKey) createCycle_(ctx, t, ctx.today);
+      // If the daily task has no open cycle (start date in the future, today is a day off, or today's is already done),
+      // schedule its next working-day cycle now so it is visible under “Coming up”.
+      const mine = ctx.cycles.filter(c => c.taskId === t.id);
+      if (!mine.some(c => !isClosed_(c))) {
+        const hasToday = mine.some(c => dkey_(ctx, c.anchor) === ctx.today);
+        const base = t.startKey > ctx.today ? t.startKey : (hasToday ? addDays_(ctx.today, 1) : ctx.today);
+        createCycle_(ctx, t, nextWorkingDay_(ctx, base));
+      }
+    } else {
+      ensureNextCycle_(ctx, t);
+    }
+  });
+}
+
+/** Recurring (non-daily) tasks: keep exactly ONE open cycle. Creates the next one only when none is open. */
+function ensureNextCycle_(ctx, task) {
+  const mine = ctx.cycles.filter(c => c.taskId === task.id);
+  if (mine.some(c => !isClosed_(c))) return null;
+  let anchor;
+  if (!mine.length) {
+    anchor = task.startKey;
+  } else {
+    const last = mine.reduce((a, b) => dkey_(ctx, a.anchor) >= dkey_(ctx, b.anchor) ? a : b);
+    const lastKey = dkey_(ctx, last.anchor);
+    anchor = addDays_(lastKey, task.every);
+    if (ctx.cfg.RECURRENCE_ANCHOR === 'COMPLETION' && last.completedAt) {
+      const k = addDays_(dkey_(ctx, last.completedAt), task.every);
+      if (k > lastKey) anchor = k;
+    }
+  }
+  return createCycle_(ctx, task, anchor);
+}
+
+function createCycle_(ctx, task, anchorKey) {
+  const id = task.id + '-' + anchorKey.replace(/-/g, '');
+  if (ctx.cycleById[id]) return null;                                  // ← idempotency guard
+  const dueKey = task.every === 1 ? anchorKey : nextWorkingDay_(ctx, anchorKey);
+  const dueAt = at_(ctx, dueKey, task.dueTime);
+  const c = {
+    id, taskId: task.id, taskName: task.name, employee: task.employee, email: task.email,
+    freq: task.freqLabel, proofType: task.proofType,
+    cycleNo: ctx.cycles.filter(x => x.taskId === task.id).length + 1,
+    anchor: dayStart_(ctx, anchorKey), dueDate: dayStart_(ctx, dueKey), dueAt, status: '',
+    proof: '', proofLink: '', completedBy: '', editedBy: '', completedAt: '', onTime: '',
+    reminderAt: '', l1At: '', ackDeadline: '',
+    resolveDeadline: addWorkingHours_(ctx, dueAt, ctx.cfg.RESOLVE_SLA_WORK_HOURS),
+    acked: false, ackAction: '', ackNote: '', ackAt: '', ackBy: '',
+    escalatedAt: '', escReason: '', closureAt: '', createdAt: ctx.now, updatedAt: ctx.now
+  };
+  c.status = computeStatus_(ctx, c);
+  ctx.cycles.push(c);
+  ctx.cycleById[id] = c;
+  writeCycle_(ctx, c);
+  ctx.changes++;
+  activity_(ctx, 'CYCLE_CREATED', c, 'Cycle #' + c.cycleNo + ' – due ' + fmt_(ctx, dueAt));
+  return c;
+}
+
+function computeStatus_(ctx, c) {
+  if (isClosed_(c)) return c.status;
+  if (ctx.now < dayStart_(ctx, dkey_(ctx, c.dueDate))) return ST.UPCOMING;
+  if (ctx.now <= asDate_(c.dueAt)) return ST.DUE;
+  return c.escalatedAt ? ST.ESCALATED : ST.OVERDUE;
+}
+
+function refreshStatuses_(ctx) {
+  ctx.cycles.forEach(c => {
+    if (isClosed_(c)) return;
+    const s = computeStatus_(ctx, c);
+    if (s !== c.status) { c.status = s; markDirty_(ctx, c); }
+  });
+}
+
+/** Daily cycles that were escalated and whose day has passed are closed as Missed (a missed day cannot be "done" later). */
+function closeMissedDaily_(ctx) {
+  ctx.cycles.forEach(c => {
+    if (isClosed_(c) || !c.escalatedAt) return;
+    const t = ctx.taskById[c.taskId];
+    const isDaily = t ? t.every === 1 : String(c.freq).indexOf('Daily') === 0;
+    if (isDaily && ctx.today > dkey_(ctx, c.dueDate)) {
+      c.status = ST.MISSED; markDirty_(ctx, c);
+      activity_(ctx, 'MISSED', c, 'Daily cycle closed as Missed after escalation');
+    }
+  });
+}
+
+/** Validates the employee's single entry and closes the cycle. Returns {ok, msg}. */
+function completeCycle_(ctx, c, input, who) {
+  if (isClosed_(c)) return { ok: false, msg: 'ℹ This cycle is already closed (' + c.status + ').' };
+  const raw = String(input === undefined || input === null ? '' : input).trim();
+  if (!raw) return { ok: false, msg: '' };
+  let proof;
+  const minChars = ctx.cfg.DAILY_MIN_CHARS;
+  if (c.proofType === PROOF.TICKET) {
+    // Portal task: accepts EITHER a valid Ticket ID OR a completion message of at least DAILY_MIN_CHARS characters.
+    const asTicket = raw.toUpperCase().replace(/\s+/g, '');
+    if (new RegExp(ctx.cfg.TICKET_REGEX).test(asTicket)) {
+      const dup = ctx.cycles.find(o => o !== c && o.proofType === PROOF.TICKET && String(o.proof).toUpperCase() === asTicket);
+      if (dup) {
+        activity_(ctx, 'REJECTED', c, 'Ticket ' + asTicket + ' already used on ' + dup.id);
+        return { ok: false, msg: '❌ Ticket ' + asTicket + ' is already recorded against ' + dup.taskName + ' (' + dup.id + '). Enter the ticket raised for THIS cycle, or a short completion message.' };
+      }
+      proof = asTicket;
+    } else if (raw.length >= minChars) {
+      proof = raw;                                   // free-text completion message
+    } else {
+      activity_(ctx, 'REJECTED', c, 'Not a Ticket ID and message too short: "' + raw + '"');
+      return { ok: false, msg: '❌ Enter either a Ticket ID (example: TKT-10021) or a short message of what was done (min ' + minChars + ' characters). Nothing was recorded – please re-enter.' };
+    }
+  } else {
+    if (raw.length < minChars) {
+      activity_(ctx, 'REJECTED', c, 'Daily summary too short: "' + raw + '"');
+      return { ok: false, msg: '❌ Please paste a 1-line summary of what you posted in the WhatsApp group (min ' + minChars + ' characters). Nothing was recorded.' };
+    }
+    proof = raw;
+  }
+  const onTime = ctx.now <= asDate_(c.dueAt);
+  c.proof = proof;
+  c.completedBy = who;
+  c.editedBy = ctx.account || '(not exposed by Google)';
+  c.completedAt = ctx.now;
+  c.onTime = onTime ? 'Yes' : 'No';
+  c.status = onTime ? ST.DONE : ST.LATE;
+  markDirty_(ctx, c);
+  activity_(ctx, 'COMPLETED', c, (onTime ? 'On time' : 'LATE') + ' – proof: ' + proof);
+  const task = ctx.taskById[c.taskId];
+  let next = null;
+  if (task && task.active) {
+    if (task.every > 1) next = ensureNextCycle_(ctx, task);
+    else next = createCycle_(ctx, task, nextWorkingDay_(ctx, addDays_(dkey_(ctx, c.dueDate), 1)));   // daily: schedule the next working day now → shows under “Coming up”
+  }
+  let msg = '✅ ' + c.taskName + ' recorded as ' + c.status + ' at ' + fmt_(ctx, ctx.now) + ' by ' + who + '.';
+  if (next) msg += ' Next cycle (#' + next.cycleNo + ') is scheduled for ' + fmt_(ctx, next.dueAt) + '.';
+  else if (task && task.every === 1) msg += ' The next daily cycle is already scheduled for the next working day.';
+  return { ok: true, msg, next };
+}
+
+// ─────────────────────────────── SLA / ALERTS / ESCALATION ───────────────────────────────
+function processSLA_(ctx) {
+  const cfg = ctx.cfg, now = ctx.now;
+  const remind = [], l1 = [], closed = [];
+  ctx.cycles.forEach(c => {
+    if (!isClosed_(c)) {
+      const due = asDate_(c.dueAt);
+      if (cfg.REMINDER_BEFORE_MIN > 0 && !c.reminderAt && now <= due && now.getTime() >= due.getTime() - cfg.REMINDER_BEFORE_MIN * 60000) remind.push(c);
+      if (!c.l1At && now.getTime() > due.getTime() + cfg.L1_GRACE_MIN * 60000) l1.push(c);
+    } else if (c.status !== ST.MISSED && c.l1At && !c.closureAt && cfg.SEND_CLOSURE_NOTICE) {
+      closed.push(c);
+    }
+  });
+
+  // 0) Employee reminder before cutoff (one email per employee per run, one per cycle ever)
+  if (cfg.SEND_EMPLOYEE_EMAILS) {
+    groupBy_(remind, 'email').forEach(items => {
+      const sent = sendStage_(ctx, 'REMINDER', items, {
+        to: items[0].email,
+        subject: subj_(ctx, 'Reminder: ' + items.length + ' task(s) due today'),
+        html: list => mailEmployeeReminder_(ctx, list)
+      });
+      sent.forEach(c => { c.reminderAt = now; markDirty_(ctx, c); });
+      flush_(ctx);
+    });
+  }
+
+  // 1) L1 – same-day digest to manager (+ overdue notice to each employee)
+  if (l1.length) {
+    l1.forEach(c => { c._ackDeadline = addWorkingHours_(ctx, now, cfg.ACK_SLA_WORK_HOURS); });
+    const sent = sendStage_(ctx, 'L1', l1, {
+      to: cfg.MANAGER_EMAIL,
+      subject: subj_(ctx, 'Pending-task alert: ' + l1.length + ' task(s) not completed by due time'),
+      html: list => mailManagerL1_(ctx, list)
+    });
+    sent.forEach(c => { c.l1At = now; c.ackDeadline = c._ackDeadline; markDirty_(ctx, c); });
+    flush_(ctx);
+    if (cfg.SEND_EMPLOYEE_EMAILS) {
+      groupBy_(sent, 'email').forEach(items => {
+        sendStage_(ctx, 'L1_EMP', items, {
+          to: items[0].email,
+          subject: subj_(ctx, 'Overdue: ' + items.length + ' task(s) – your manager has been informed'),
+          html: list => mailEmployeeOverdue_(ctx, list)
+        });
+      });
+    }
+  }
+
+  // 2) L2 – leadership escalation (unresolved past resolve deadline OR manager did not acknowledge in time)
+  const l2 = [];
+  ctx.cycles.forEach(c => {
+    if (isClosed_(c) || c.escalatedAt) return;
+    const reasons = [];
+    if (c.resolveDeadline && now > asDate_(c.resolveDeadline)) reasons.push('Task still not completed ' + cfg.RESOLVE_SLA_WORK_HOURS + ' working hours after due time');
+    if (c.l1At && !isTrue_(c.acked) && c.ackDeadline && now > asDate_(c.ackDeadline)) reasons.push('Manager did not acknowledge the alert within ' + cfg.ACK_SLA_WORK_HOURS + ' working hours');
+    if (reasons.length) { c._reasons = reasons.join(' + '); l2.push(c); }
+  });
+  if (l2.length) {
+    const sent = sendStage_(ctx, 'L2', l2, {
+      to: cfg.LEADERSHIP_EMAILS, cc: cfg.MANAGER_EMAIL,
+      subject: subj_(ctx, 'ESCALATION: ' + l2.length + ' recurring task(s) unresolved'),
+      html: list => mailLeadershipL2_(ctx, list)
+    });
+    sent.forEach(c => { c.escalatedAt = now; c.escReason = c._reasons; c.status = ST.ESCALATED; markDirty_(ctx, c); });
+    flush_(ctx);
+  }
+
+  // 3) Closure notice – tells manager (and leadership, if it had been escalated) that the loop is closed
+  if (closed.length) {
+    const anyEsc = closed.some(c => c.escalatedAt);
+    const sent = sendStage_(ctx, 'CLOSED', closed, {
+      to: cfg.MANAGER_EMAIL, cc: anyEsc ? cfg.LEADERSHIP_EMAILS : '',
+      subject: subj_(ctx, 'Resolved: ' + closed.length + ' previously-alerted task(s) now completed'),
+      html: list => mailClosure_(ctx, list)
+    });
+    sent.forEach(c => { c.closureAt = now; markDirty_(ctx, c); });
+    flush_(ctx);
+  }
+}
+
+/**
+ * Sends one digest email for the items that have NOT yet had this stage (checked against Alert_Log keys),
+ * logs one Alert_Log row per item, and returns the items whose stage is now done.
+ * A FAILED send returns [] so the next run retries; nothing is ever sent twice.
+ */
+function sendStage_(ctx, stage, items, mail) {
+  const fresh = items.filter(c => !ctx.alertKeys.has(c.id + '|' + stage));
+  if (!fresh.length) return [];
+  let delivery;
+  if (ctx.cfg.EMAIL_MODE !== 'LIVE') delivery = 'LOGGED (EMAIL_MODE=LOG_ONLY)';
+  else if (!mail.to) delivery = 'SKIPPED – no recipient configured';
+  else {
+    try {
+      MailApp.sendEmail({ to: mail.to, cc: mail.cc || '', subject: mail.subject, htmlBody: mail.html(fresh), name: 'Comp Ops Bot' });
+      delivery = 'SENT';
+    } catch (err) {
+      delivery = 'FAILED: ' + err.message;
+    }
+  }
+  const sh = ctx.ss.getSheetByName(SH.ALERTS);
+  const rows = fresh.map(c => [new Date(), ctx.now, c.id + '|' + stage, stage, c.id, c.employee, c.taskName, mail.to || '', mail.cc || '', mail.subject, delivery]);
+  sh.getRange(sh.getLastRow() + 1, 1, rows.length, ALERT_HEADERS.length).setValues(rows);
+  ctx.changes++;
+  if (delivery.indexOf('FAILED') === 0) return [];
+  fresh.forEach(c => ctx.alertKeys.add(c.id + '|' + stage));
+  return fresh;
+}
+
+// ─────────────────────────────── EDIT HANDLING (single point of update) ───────────────────────────────
+function handleEditCore_(e, accountOverride) {
+  const sh = e.range.getSheet();
+  const name = sh.getName();
+  const ctx = loadCtx_();
+  ctx.account = accountOverride || userEmail_(e);
+  if (name.indexOf(EMP_TAB_PREFIX) === 0) handleEmployeeEdit_(ctx, e, sh);
+  else if (name === SH.DASH) handleManagerEdit_(ctx, e, sh);
+  flush_(ctx);
+  flushLogs_(ctx);
+}
+
+const EMP_COL = { ID: 1, ENTRY: 8, LINK: 9, MSG: 10, TYPE: 11, WIDTH: 11 };
+const DASH_COL = { ID: 1, ACK: 8, ACTION: 9, NOTE: 10, MSG: 13, TYPE: 14, WIDTH: 14 };
+
+function handleEmployeeEdit_(ctx, e, sh) {
+  const emp = ctx.employees.find(x => x.tab === sh.getName());
+  if (!emp) return;
+  const r0 = e.range.getRow(), nr = e.range.getNumRows(), c0 = e.range.getColumn(), nc = e.range.getNumColumns();
+  const vals = sh.getRange(r0, 1, nr, EMP_COL.WIDTH).getValues();
+  const touchesEntry = c0 <= EMP_COL.LINK && c0 + nc - 1 >= EMP_COL.ENTRY;
+  const msgs = [];
+  if (!touchesEntry) msgs.push('⚠ Only the yellow columns are read. Your change elsewhere was undone.');
+  vals.forEach(v => {
+    if (!touchesEntry) return;
+    const id = String(v[EMP_COL.ID - 1]).trim();
+    if (!id || v[EMP_COL.TYPE - 1] !== 'PENDING') { msgs.push('⚠ That row is not an open task – change undone.'); return; }
+    const c = ctx.cycleById[id];
+    if (!c || c.employee !== emp.name) return;
+    const link = String(v[EMP_COL.LINK - 1] || '').trim();
+    if (link !== String(c.proofLink || '')) { c.proofLink = link; markDirty_(ctx, c); }
+    const entry = v[EMP_COL.ENTRY - 1];
+    if (String(entry).trim() !== '') {
+      const res = completeCycle_(ctx, c, entry, emp.name);
+      ctx.messages[c.id] = res.msg;
+      if (res.msg) msgs.push(res.msg);
+    }
+  });
+  flush_(ctx);
+  ctx.banner = msgs.join('   ');
+  rebuildEmployeeTab_(ctx, emp, true);
+  rebuildDashboard_(ctx, false);
+  if (msgs.length) toast_(msgs.join('\n'));
+}
+
+function handleManagerEdit_(ctx, e, sh) {
+  const r0 = e.range.getRow(), nr = e.range.getNumRows(), c0 = e.range.getColumn(), nc = e.range.getNumColumns();
+  const vals = sh.getRange(r0, 1, nr, DASH_COL.WIDTH).getValues();
+  const touches = c0 <= DASH_COL.NOTE && c0 + nc - 1 >= DASH_COL.ACK;
+  const msgs = [];
+  if (!touches) msgs.push('⚠ Only the yellow acknowledgement columns are read. Your change elsewhere was undone.');
+  vals.forEach(v => {
+    if (!touches || v[DASH_COL.TYPE - 1] !== 'ACK') return;
+    const c = ctx.cycleById[String(v[DASH_COL.ID - 1]).trim()];
+    if (!c) return;
+    const ticked = isTrue_(v[DASH_COL.ACK - 1]);
+    const action = String(v[DASH_COL.ACTION - 1] || '').trim();
+    const note = String(v[DASH_COL.NOTE - 1] || '').trim();
+    if (isTrue_(c.acked)) {
+      if (note !== String(c.ackNote || '')) { c.ackNote = note; markDirty_(ctx, c); activity_(ctx, 'ACK_NOTE', c, note); ctx.messages[c.id] = '📝 Note updated.'; }
+      if (!ticked) ctx.messages[c.id] = 'ℹ Acknowledgement was already recorded on ' + fmt_(ctx, c.ackAt) + ' and cannot be withdrawn.';
+      return;
+    }
+    if (action !== String(c.ackAction || '') || note !== String(c.ackNote || '')) { c.ackAction = action; c.ackNote = note; markDirty_(ctx, c); }
+    if (ticked) {
+      if (!action) {
+        ctx.messages[c.id] = '❌ Choose "Action Taken" first, then tick ✔ Acknowledged.';
+        activity_(ctx, 'ACK_REJECTED', c, 'Ticked without an action');
+      } else {
+        c.acked = true; c.ackAt = ctx.now; c.ackBy = ctx.cfg.MANAGER_NAME + (ctx.account ? ' (' + ctx.account + ')' : '');
+        markDirty_(ctx, c);
+        activity_(ctx, 'ACKNOWLEDGED', c, action + (note ? ' – ' + note : ''));
+        ctx.messages[c.id] = '✅ Acknowledged at ' + fmt_(ctx, ctx.now) + '. Task status: ' + c.status + '.';
+      }
+    }
+    if (ctx.messages[c.id]) msgs.push(c.id + ': ' + ctx.messages[c.id]);
+  });
+  flush_(ctx);
+  ctx.banner = msgs.join('   ');
+  rebuildDashboard_(ctx, true);
+  if (msgs.length) toast_(msgs.join('\n'));
+}
+
+// ─────────────────────────────── VIEWS ───────────────────────────────
+function rebuildAllViews_(ctx, force) {
+  ctx.employees.forEach(emp => rebuildEmployeeTab_(ctx, emp, force));
+  rebuildDashboard_(ctx, force);
+}
+
+function rebuildEmployeeTab_(ctx, emp, force) {
+  const sh = ctx.ss.getSheetByName(emp.tab) || ctx.ss.insertSheet(emp.tab);
+  const W = EMP_COL.WIDTH, g = [];
+  const spec = { width: W, nowRow: 3, bannerRow: 4, sections: [], headers: [], entry: [], status: [], hide: [W],
+    widths: [115, 230, 150, 60, 150, 140, 300, 300, 200, 420, 30] };
+  const row = a => { const r = a.slice(); while (r.length < W) r.push(''); g.push(r); return g.length; };
+  const horizon = addDays_(ctx.today, ctx.cfg.LOOKAHEAD_DAYS);
+  const mine = ctx.cycles.filter(c => c.employee === emp.name);
+  const pending = mine.filter(c => !isClosed_(c) && isActionable_(ctx, c, horizon)).sort(byDue_);
+  const later = mine.filter(c => !isClosed_(c) && !isActionable_(ctx, c, horizon)).sort(byDue_);
+  const since = ctx.now.getTime() - 14 * 86400000;
+  const done = mine.filter(c => isClosed_(c) && asDate_(c.completedAt || c.updatedAt) && asDate_(c.completedAt || c.updatedAt).getTime() >= since)
+    .sort((a, b) => asDate_(b.completedAt || b.updatedAt) - asDate_(a.completedAt || a.updatedAt));
+
+  row(['My Tasks — ' + emp.name]);
+  row(['HOW TO USE: do the task, then type the Ticket ID or a short message of what was done (portal tasks), or a 1-line summary of what you posted (daily WhatsApp update) in the YELLOW column and press Enter. That is your only update – the system records who/when, closes the cycle, schedules the next one and keeps your manager informed.']);
+  row([nowLine_(ctx)]);
+  row([ctx.banner || '']);
+  spec.sections.push(row(['① ACTION NEEDED (due, overdue, or due within ' + ctx.cfg.LOOKAHEAD_DAYS + ' days)']));
+  spec.headers.push(row(['Cycle ID', 'Task', 'Frequency', 'Cycle #', 'Due At', 'Status', 'Proof Required', '✍ TICKET ID / UPDATE  (type here)', 'Proof Link (optional)', 'System Message', 'type']));
+  const first = g.length + 1;
+  pending.forEach(c => {
+    const r = row([c.id, c.taskName, c.freq, c.cycleNo, fmt_(ctx, c.dueAt), statusLabel_(c.status), proofHint_(ctx, c), '', c.proofLink || '', ctx.messages[c.id] || '', 'PENDING']);
+    spec.status.push({ row: r, col: 6, status: c.status });
+  });
+  if (pending.length) spec.entry.push({ row: first, col: EMP_COL.ENTRY, n: pending.length, ncols: 2 });
+  else row(['', '🎉 Nothing pending right now.', '', '', '', '', '', '', '', '', 'INFO']);
+  row(['']);
+  spec.sections.push(row(['② COMING UP – already scheduled automatically, no action yet']));
+  spec.headers.push(row(['Cycle ID', 'Task', 'Frequency', 'Cycle #', 'Due At', 'Status', 'Proof Required', '', '', '', 'type']));
+  later.forEach(c => { const r = row([c.id, c.taskName, c.freq, c.cycleNo, fmt_(ctx, c.dueAt), statusLabel_(c.status), proofHint_(ctx, c), '', '', '', 'LATER']); spec.status.push({ row: r, col: 6, status: c.status }); });
+  if (!later.length) row(['', '—', '', '', '', '', '', '', '', '', 'INFO']);
+  row(['']);
+  spec.sections.push(row(['③ RECENTLY CLOSED (last 14 days) – read only']));
+  spec.headers.push(row(['Cycle ID', 'Task', 'Frequency', 'Cycle #', 'Due At', 'Status', 'Ticket ID / Update', 'Completed At', 'Proof Link', 'Recorded By', 'type']));
+  done.forEach(c => { const r = row([c.id, c.taskName, c.freq, c.cycleNo, fmt_(ctx, c.dueAt), statusLabel_(c.status), c.proof || '', fmt_(ctx, c.completedAt), c.proofLink || '', c.completedBy ? c.completedBy + ' (' + (c.onTime === 'Yes' ? 'on time' : 'late') + ')' : '', 'DONE']); spec.status.push({ row: r, col: 6, status: c.status }); });
+  if (!done.length) row(['', '—', '', '', '', '', '', '', '', '', 'INFO']);
+  renderView_(ctx, sh, g, spec, force);
+}
+
+function rebuildDashboard_(ctx, force) {
+  const sh = ctx.ss.getSheetByName(SH.DASH) || ctx.ss.insertSheet(SH.DASH);
+  const W = DASH_COL.WIDTH, g = [];
+  const spec = { width: W, nowRow: 2, bannerRow: 3, sections: [], headers: [], entry: [], status: [], checkbox: [], dropdown: [], hide: [W], checkboxCol: DASH_COL.ACK,
+    widths: [125, 110, 210, 140, 190, 140, 160, 105, 260, 300, 200, 260, 380, 30] };
+  const row = a => { const r = a.slice(); while (r.length < W) r.push(''); g.push(r); return g.length; };
+  const horizon = addDays_(ctx.today, ctx.cfg.LOOKAHEAD_DAYS);
+  const now = ctx.now;
+
+  row(['Manager Dashboard — Recurring Tasks']);
+  row([nowLine_(ctx)]);
+  row([ctx.banner || (ctx.taskErrors.length ? '⚠ Task_Master problems (rows skipped): ' + ctx.taskErrors.join(' | ') : '')]);
+  row(['']);
+  spec.sections.push(row(['① TEAM SUMMARY – who has pending / overdue work (no need to open each employee tab)']));
+  spec.headers.push(row(['Employee', 'Action Needed', 'Due Today', 'Overdue', 'Escalated', 'Upcoming (later)', 'Completed (30d)', 'On-time % (30d)', 'Next Due', '', '', '', '', 'type']));
+  ctx.employees.forEach(emp => {
+    const mine = ctx.cycles.filter(c => c.employee === emp.name);
+    const open = mine.filter(c => !isClosed_(c)).sort(byDue_);
+    const action = open.filter(c => isActionable_(ctx, c, horizon));
+    const n = s => open.filter(c => c.status === s).length;
+    const done = mine.filter(c => (c.status === ST.DONE || c.status === ST.LATE) && asDate_(c.completedAt) && asDate_(c.completedAt).getTime() >= now.getTime() - 30 * 86400000);
+    const pct = done.length ? Math.round(100 * done.filter(c => c.onTime === 'Yes').length / done.length) + '%' : '–';
+    const r = row([emp.name, action.length, n(ST.DUE), n(ST.OVERDUE), n(ST.ESCALATED), open.length - action.length, done.length, pct,
+      open.length ? open[0].taskName + ' – ' + fmt_(ctx, open[0].dueAt) : '—', '', '', '', '', 'SUM']);
+    if (n(ST.ESCALATED)) spec.status.push({ row: r, col: 1, status: ST.ESCALATED });
+    else if (n(ST.OVERDUE)) spec.status.push({ row: r, col: 1, status: ST.OVERDUE });
+    else if (n(ST.DUE)) spec.status.push({ row: r, col: 1, status: ST.DUE });
+  });
+  row(['']);
+  spec.sections.push(row(['② ALERTS – REVIEW & ACKNOWLEDGE: call/message the employee → choose “Action Taken” → add a note → tick ✔ before the “Ack By” time (otherwise it auto-escalates to leadership)']));
+  spec.headers.push(row(['Cycle ID', 'Employee', 'Task', 'Due At', 'Task Status (live)', 'Alert Sent', 'Ack By (deadline)', '✔ Acknowledged', 'Action Taken', 'Manager Note', 'Ack At / By', 'Escalated to Leadership?', 'System Message', 'type']));
+  const alerted = ctx.cycles.filter(c => c.l1At && (!isClosed_(c) || !isTrue_(c.acked) || asDate_(c.l1At).getTime() >= now.getTime() - 14 * 86400000))
+    .sort((a, b) => (isClosed_(a) - isClosed_(b)) || (asDate_(a.dueAt) - asDate_(b.dueAt)));
+  const firstAck = g.length + 1;
+  alerted.forEach(c => {
+    const ackLate = !isTrue_(c.acked) && c.ackDeadline && now > asDate_(c.ackDeadline);
+    const r = row([c.id, c.employee, c.taskName, fmt_(ctx, c.dueAt),
+      statusLabel_(c.status) + (c.completedAt ? ' – ' + fmt_(ctx, c.completedAt) : ''),
+      fmt_(ctx, c.l1At), fmt_(ctx, c.ackDeadline) + (ackLate ? '  ⚠ MISSED' : ''),
+      isTrue_(c.acked), c.ackAction || '', c.ackNote || '',
+      c.ackAt ? fmt_(ctx, c.ackAt) + ' – ' + c.ackBy : '',
+      c.escalatedAt ? 'YES – ' + fmt_(ctx, c.escalatedAt) + ' (' + c.escReason + ')' : 'No',
+      ctx.messages[c.id] || '', 'ACK']);
+    spec.status.push({ row: r, col: 5, status: c.status });
+  });
+  if (alerted.length) {
+    spec.entry.push({ row: firstAck, col: DASH_COL.ACK, n: alerted.length, ncols: 3 });
+    spec.checkbox.push({ row: firstAck, col: DASH_COL.ACK, n: alerted.length });
+    spec.dropdown.push({ row: firstAck, col: DASH_COL.ACTION, n: alerted.length, list: MANAGER_ACTIONS });
+  } else row(['', 'No manager alerts yet.', '', '', '', '', '', '', '', '', '', '', '', 'INFO']);
+  row(['']);
+  spec.sections.push(row(['③ ALL OPEN ITEMS – team-wide (due within ' + ctx.cfg.LOOKAHEAD_DAYS + ' days or overdue)']));
+  spec.headers.push(row(['Cycle ID', 'Employee', 'Task', 'Due At', 'Status', 'Overdue By', 'Proof Required', '', 'Resolve Deadline (auto-escalation)', '', '', '', '', 'type']));
+  const open = ctx.cycles.filter(c => !isClosed_(c) && isActionable_(ctx, c, horizon)).sort(byDue_);
+  open.forEach(c => {
+    const over = now - asDate_(c.dueAt);
+    const r = row([c.id, c.employee, c.taskName, fmt_(ctx, c.dueAt), statusLabel_(c.status), over > 0 ? dur_(over) : '', proofHint_(ctx, c), '', fmt_(ctx, c.resolveDeadline), '', '', '', '', 'OPEN']);
+    spec.status.push({ row: r, col: 5, status: c.status });
+  });
+  if (!open.length) row(['', '🎉 Nothing open.', '', '', '', '', '', '', '', '', '', '', '', 'INFO']);
+  renderView_(ctx, sh, g, spec, force);
+}
+
+/** Writes a view in one batch. Skips the rewrite when nothing changed (protects a user who is mid-typing). */
+function renderView_(ctx, sh, g, spec, force) {
+  const W = spec.width, N = g.length;
+  const sig = digest_(JSON.stringify(g.filter((r, i) => i !== spec.nowRow - 1)));
+  const props = PropertiesService.getDocumentProperties();
+  const pkey = 'viewsig_' + sh.getSheetId();
+  if (!force && props.getProperty(pkey) === sig && String(sh.getRange(1, 1).getValue()) !== '') {
+    sh.getRange(spec.nowRow, 1).setValue(g[spec.nowRow - 1][0]);
+    return false;
+  }
+  sh.clear();
+  sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).clearDataValidations();
+  if (sh.getMaxColumns() < W) sh.insertColumnsAfter(sh.getMaxColumns(), W - sh.getMaxColumns());
+  if (sh.getMaxRows() < N + 5) sh.insertRowsAfter(sh.getMaxRows(), N + 5 - sh.getMaxRows());
+  const cb = spec.checkboxCol || 0;
+  if (cb) {
+    if (cb > 1) sh.getRange(1, 1, N, cb - 1).setNumberFormat('@');
+    if (cb < W) sh.getRange(1, cb + 1, N, W - cb).setNumberFormat('@');
+  } else sh.getRange(1, 1, N, W).setNumberFormat('@');
+  (spec.checkbox || []).forEach(x => sh.getRange(x.row, x.col, x.n, 1).insertCheckboxes());
+  sh.getRange(1, 1, N, W).setValues(g);
+  sh.getRange(1, 1, N, W).setFontFamily('Arial').setFontSize(10).setVerticalAlignment('middle');
+  sh.getRange(1, 1).setFontSize(16).setFontWeight('bold').setFontColor('#1c4587');
+  sh.getRange(2, 1).setFontStyle('italic').setFontColor('#444444');
+  sh.getRange(spec.nowRow, 1).setFontColor(ctx.cfg.TEST_MODE ? '#cc0000' : '#38761d').setFontWeight('bold');
+  if (g[spec.bannerRow - 1][0]) sh.getRange(spec.bannerRow, 1).setFontWeight('bold').setFontColor('#b45f06');
+  spec.sections.forEach(r => sh.getRange(r, 1, 1, W - 1).setBackground('#cfe2f3').setFontWeight('bold').setFontColor('#1c4587'));
+  spec.headers.forEach(r => sh.getRange(r, 1, 1, W - 1).setBackground('#434343').setFontColor('#ffffff').setFontWeight('bold').setWrap(true));
+  spec.entry.forEach(x => sh.getRange(x.row, x.col, x.n, x.ncols).setBackground('#fff2cc').setBorder(true, true, true, true, true, true, '#bf9000', SpreadsheetApp.BorderStyle.SOLID));
+  spec.status.forEach(x => sh.getRange(x.row, x.col).setBackground(STATUS_COLORS[x.status] || null));
+  (spec.dropdown || []).forEach(x => sh.getRange(x.row, x.col, x.n, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(x.list, true).setCompwInvalid(false).build()));
+  spec.widths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
+  spec.hide.forEach(c => sh.hideColumns(c));
+  // Warning-only protection: everything except the yellow input cells shows a warning before it can be changed.
+  try {
+    sh.getProtections(SpreadsheetApp.ProtectionType.SHEET).forEach(p => { if (p.getDescription() === VIEW_TAG) p.remove(); });
+    const p = sh.protect().setDescription(VIEW_TAG).setWarningOnly(true);
+    if (spec.entry.length) p.setUnprotectedRanges(spec.entry.map(x => sh.getRange(x.row, x.col, x.n, x.ncols)));
+  } catch (err) { console.warn('Protection skipped on ' + sh.getName() + ': ' + err.message); }   // never let cosmetics block an update
+  props.setProperty(pkey, sig);
+  return true;
+}
+
+// ─────────────────────────────── EMAIL TEMPLATES ───────────────────────────────
+function mailManagerL1_(ctx, list) {
+  const rows = list.map(c => [c.employee, c.taskName, c.id, fmt_(ctx, c.dueAt), dur_(ctx.now - asDate_(c.dueAt)), proofHint_(ctx, c), fmt_(ctx, c._ackDeadline), fmt_(ctx, c.resolveDeadline)]);
+  return wrapMail_(ctx, 'Pending recurring tasks – action needed today',
+    '<p>Hi ' + esc_(ctx.cfg.MANAGER_NAME) + ',</p>' +
+    '<p>The following recurring task(s) were <b>not completed by their due time</b>:</p>' +
+    htmlTable_(['Employee', 'Task', 'Cycle', 'Due At', 'Overdue By', 'Proof Required', 'Acknowledge By', 'Auto-escalates if not done by'], rows) +
+    '<p><b>What you need to do – before the “Acknowledge By” time:</b></p><ol>' +
+    '<li>Call / message the employee and find out why it is pending.</li>' +
+    '<li>Open the <a href="' + sheetUrl_(ctx, SH.DASH) + '">Manager Dashboard</a> → section ② → choose <b>Action Taken</b>, add a short note, then tick <b>✔ Acknowledged</b>.</li>' +
+    '<li>Make sure the employee enters the Ticket ID / update in their own <i>My Tasks</i> tab (the task closes automatically).</li></ol>' +
+    '<p>If an item is <b>not acknowledged</b> by its “Acknowledge By” time, <b>or</b> is <b>still not completed</b> by its “Auto-escalates” time, ' +
+    'it is escalated to leadership automatically. You will not get repeat emails for these items; you will get one “Resolved” email when they are completed.</p>');
+}
+function mailEmployeeOverdue_(ctx, list) {
+  return wrapMail_(ctx, 'Your task is overdue',
+    '<p>Hi ' + esc_(list[0].employee) + ',</p><p>The following task(s) passed their due time and your manager has been informed:</p>' +
+    htmlTable_(['Task', 'Due At', 'Proof Required'], list.map(c => [c.taskName, fmt_(ctx, c.dueAt), proofHint_(ctx, c)])) +
+    '<p>Please complete it now and enter the Ticket ID / update in <a href="' + sheetUrl_(ctx, empTab_(ctx, list[0].employee)) + '">your My Tasks tab</a>. ' +
+    'If it is still open by <b>' + fmt_(ctx, list[0].resolveDeadline) + '</b> it will be escalated to leadership.</p>');
+}
+function mailEmployeeReminder_(ctx, list) {
+  return wrapMail_(ctx, 'Reminder – due today',
+    '<p>Hi ' + esc_(list[0].employee) + ',</p><p>Friendly reminder – these are due shortly:</p>' +
+    htmlTable_(['Task', 'Due At', 'Proof Required'], list.map(c => [c.taskName, fmt_(ctx, c.dueAt), proofHint_(ctx, c)])) +
+    '<p>When done, enter it in <a href="' + sheetUrl_(ctx, empTab_(ctx, list[0].employee)) + '">your My Tasks tab</a> – that is the only update needed.</p>');
+}
+function mailLeadershipL2_(ctx, list) {
+  const rows = list.map(c => [c.employee, c.taskName, fmt_(ctx, c.dueAt), dur_(ctx.now - asDate_(c.dueAt)), fmt_(ctx, c.l1At),
+    isTrue_(c.acked) ? 'Yes – ' + fmt_(ctx, c.ackAt) : 'NO', [c.ackAction, c.ackNote].filter(String).join(' – ') || '—', c._reasons]);
+  return wrapMail_(ctx, 'Escalation – recurring tasks unresolved',
+    '<p>Dear Leadership team,</p><p>The following recurring task(s) breached their SLA and are escalated for your attention:</p>' +
+    htmlTable_(['Employee', 'Task', 'Due At', 'Overdue By', 'Manager Alerted', 'Manager Acknowledged?', 'Manager Action / Note', 'Escalation Reason'], rows) +
+    '<p>Live status: <a href="' + sheetUrl_(ctx, SH.DASH) + '">Manager Dashboard</a>. This is the only escalation email for these items; you will be copied on the “Resolved” notice when they close.</p>');
+}
+function mailClosure_(ctx, list) {
+  return wrapMail_(ctx, 'Resolved – alerted tasks now completed',
+    '<p>The following previously-alerted task(s) have now been completed:</p>' +
+    htmlTable_(['Employee', 'Task', 'Due At', 'Completed At', 'Ticket ID / Update', 'Manager Acknowledged?', 'Was Escalated?'],
+      list.map(c => [c.employee, c.taskName, fmt_(ctx, c.dueAt), fmt_(ctx, c.completedAt), c.proof, isTrue_(c.acked) ? 'Yes' : 'No', c.escalatedAt ? 'Yes' : 'No'])));
+}
+function wrapMail_(ctx, title, body) {
+  return '<div style="font-family:Arial,sans-serif;font-size:13px;color:#222;max-width:900px">' +
+    '<div style="background:#1c4587;color:#fff;padding:10px 14px;font-size:15px;font-weight:bold">Comp Ops · ' + esc_(title) + '</div>' +
+    '<div style="padding:12px 4px">' + body + '</div>' +
+    '<div style="color:#888;font-size:11px;border-top:1px solid #ddd;padding-top:6px">Automated by the Comp Ops recurring-task system · times in ' + esc_(ctx.tz) +
+    (ctx.cfg.TEST_MODE ? ' · <b style="color:#c00">SIMULATED CLOCK: ' + esc_(fmt_(ctx, ctx.now)) + '</b>' : '') + '</div></div>';
+}
+function htmlTable_(head, rows) {
+  const th = head.map(h => '<th style="background:#434343;color:#fff;padding:6px 8px;text-align:left;font-size:12px">' + esc_(h) + '</th>').join('');
+  const tr = rows.map((r, i) => '<tr style="background:' + (i % 2 ? '#f5f5f5' : '#ffffff') + '">' +
+    r.map(v => '<td style="padding:6px 8px;border-bottom:1px solid #e5e5e5;font-size:12px">' + esc_(v) + '</td>').join('') + '</tr>').join('');
+  return '<table style="border-collapse:collapse;margin:6px 0">' + '<tr>' + th + '</tr>' + tr + '</table>';
+}
+function subj_(ctx, s) {
+  return '[Comp Ops] ' + s + ' – ' + Utilities.formatDate(ctx.now, ctx.tz, 'dd-MMM-yyyy') + (ctx.cfg.TEST_MODE ? ' [SIMULATED ' + Utilities.formatDate(ctx.now, ctx.tz, 'HH:mm') + ']' : '');
+}
+
+// ─────────────────────────────── CONTEXT / DATA ACCESS ───────────────────────────────
+function loadCtx_(opts) {
+  opts = opts || {};
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const cfg = readConfig_(ss);
+  const ctx = { ss, cfg, tz: cfg.TIMEZONE, messages: {}, banner: '', changes: 0, dirty: [], actBuf: [], account: '' };
+  ctx.weeklyOff = String(cfg.WEEKLY_OFF).split(',').map(s => ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'].indexOf(s.trim().slice(0, 3).toUpperCase())).filter(i => i >= 0);
+  cfg.WORK_START_HM = hm_(ctx, cfg.WORK_START, '10:00');
+  cfg.WORK_END_HM = hm_(ctx, cfg.WORK_END, '19:00');
+  ctx.holidays = {};
+  const hol = ss.getSheetByName(SH.HOL);
+  if (hol && hol.getLastRow() > 1) hol.getRange(2, 1, hol.getLastRow() - 1, 1).getValues().forEach(r => { const k = dkey_(ctx, r[0]); if (k) ctx.holidays[k] = true; });
+  ctx.realToday = dkey_(ctx, new Date());
+  ctx.now = getNow_(ctx);
+  ctx.today = dkey_(ctx, ctx.now);
+  // employees
+  ctx.employees = []; ctx.empByName = {};
+  const es = ss.getSheetByName(SH.EMP);
+  if (es) readTable_(es, EF).rows.forEach(r => {
+    const name = String(r.name).trim(); if (!name) return;
+    const e = { name, email: String(r.email).trim(), tab: String(r.tab).trim() || EMP_TAB_PREFIX + name };
+    if (e.tab.indexOf(EMP_TAB_PREFIX) !== 0) e.tab = EMP_TAB_PREFIX + name;
+    ctx.employees.push(e); ctx.empByName[name] = e;
+  });
+  readTasks_(ctx);
+  ctx.cycles = []; ctx.cycleById = {}; ctx.alertKeys = new Set();
+  if (opts.skipCycles) return ctx;
+  const cs = ss.getSheetByName(SH.CYCLES);
+  ctx.cycleSheet = cs;
+  const hdr = cs.getRange(1, 1, 1, CF.length).getValues()[0].map(String);
+  CF.forEach(([, h], i) => { if (hdr[i] !== h) throw new Error('Cycles sheet headers were changed (column ' + (i + 1) + ' should be "' + h + '"). Run ⚙ Comp Ops ▸ Setup / repair.'); });
+  readTable_(cs, CF).rows.forEach(c => {
+    c.id = String(c.id).trim(); if (!c.id) return;
+    c.taskId = String(c.taskId); c.employee = String(c.employee); c.proofType = String(c.proofType); c.proof = String(c.proof); c.status = String(c.status);
+    if (ctx.cycleById[c.id]) return;   // defensive: never act on an accidental duplicate row
+    ctx.cycles.push(c); ctx.cycleById[c.id] = c;
+  });
+  const al = ss.getSheetByName(SH.ALERTS);
+  if (al && al.getLastRow() > 1) al.getRange(2, 1, al.getLastRow() - 1, ALERT_HEADERS.length).getValues().forEach(r => {
+    if (r[2] && String(r[10]).indexOf('FAILED') !== 0) ctx.alertKeys.add(String(r[2]));
+  });
+  return ctx;
+}
+
+function readTasks_(ctx) {
+  ctx.tasks = []; ctx.taskById = {}; ctx.taskErrors = [];
+  const sh = ctx.ss.getSheetByName(SH.TASKS);
+  if (!sh) return;
+  readTable_(sh, TF).rows.forEach(r => {
+    const id = String(r.id).trim(); if (!id) return;
+    const every = parseInt(r.every, 10);
+    const proofType = String(r.proofType).trim().toUpperCase() || (every === 1 ? PROOF.DAILY : PROOF.TICKET);
+    const startKey = dkey_(ctx, r.start);
+    const emp = ctx.empByName[String(r.employee).trim()];
+    const errs = [];
+    if (ctx.taskById[id]) errs.push('duplicate Task ID');
+    if (!(every >= 1)) errs.push('Repeat Every must be a number ≥ 1');
+    if (!startKey) errs.push('First Due Date missing/invalid');
+    if (!emp) errs.push('Assigned To "' + r.employee + '" not in Employees');
+    if ([PROOF.TICKET, PROOF.DAILY].indexOf(proofType) < 0) errs.push('Proof Type must be TICKET or DAILY_UPDATE');
+    if (errs.length) { ctx.taskErrors.push(id + ': ' + errs.join(', ')); return; }
+    const t = {
+      id, name: String(r.name).trim() || id, employee: emp.name, email: emp.email, every, proofType, startKey,
+      dueTime: hm_(ctx, r.dueTime, every === 1 ? '11:00' : '17:00'),
+      active: r.active === '' ? true : isTrue_(r.active),
+      proofHint: String(r.proofHint).trim() || (proofType === PROOF.TICKET ? 'Ticket ID from the portal (e.g. TKT-10021) or a short message of what was done' : '1-line summary of the update you posted in WhatsApp')
+    };
+    t.freqLabel = every === 1 ? 'Daily (working days)' : 'Every ' + every + ' days';
+    ctx.tasks.push(t); ctx.taskById[id] = t;
+  });
+}
+
+function readConfig_(ss) {
+  const map = {};
+  CONFIG_DEFAULTS.forEach(([k, v]) => { map[k] = v; });
+  const sh = ss.getSheetByName(SH.CONFIG);
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(([k, v]) => {
+    k = String(k).trim();
+    if (k) map[k] = (v instanceof Date) ? v : String(v).trim();
+  });
+  const dflt = k => CONFIG_DEFAULTS.find(x => x[0] === k)[1];
+  const cfg = Object.assign({}, map);
+  ['REMINDER_BEFORE_MIN', 'L1_GRACE_MIN', 'ACK_SLA_WORK_HOURS', 'RESOLVE_SLA_WORK_HOURS', 'LOOKAHEAD_DAYS', 'DAILY_MIN_CHARS'].forEach(k => {
+    const n = Number(map[k] === '' ? dflt(k) : map[k]); cfg[k] = isNaN(n) ? Number(dflt(k)) : n;
+  });
+  ['SEND_EMPLOYEE_EMAILS', 'SEND_CLOSURE_NOTICE', 'TEST_MODE'].forEach(k => { cfg[k] = isTrue_(map[k]); });
+  cfg.EMAIL_MODE = String(map.EMAIL_MODE).toUpperCase() === 'LOG_ONLY' ? 'LOG_ONLY' : 'LIVE';
+  cfg.RECURRENCE_ANCHOR = String(map.RECURRENCE_ANCHOR).toUpperCase() === 'COMPLETION' ? 'COMPLETION' : 'SCHEDULE';
+  cfg.TIMEZONE = String(map.TIMEZONE || 'Asia/Kolkata');
+  cfg.TICKET_REGEX = String(map.TICKET_REGEX || dflt('TICKET_REGEX'));
+  return cfg;
+}
+
+function setConfigValue_(ss, key, value) {
+  const sh = ss.getSheetByName(SH.CONFIG);
+  const n = Math.max(sh.getLastRow() - 1, 0);
+  const keys = n ? sh.getRange(2, 1, n, 1).getValues().map(r => String(r[0]).trim()) : [];
+  const i = keys.indexOf(key);
+  const cell = i >= 0 ? sh.getRange(i + 2, 2) : sh.getRange(sh.getLastRow() + 1, 1, 1, 2);
+  if (i >= 0) { cell.setNumberFormat('@'); cell.setValue(String(value)); }
+  else { cell.setValues([[key, String(value)]]); }
+}
+function setSimNow_(v) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  setConfigValue_(ss, 'TEST_MODE', 'TRUE');
+  setConfigValue_(ss, 'TEST_NOW', v);
+}
+/** Puts the system back on the real clock (TEST_MODE = FALSE, TEST_NOW cleared). */
+function setRealClock_(ss) {
+  setConfigValue_(ss, 'TEST_MODE', 'FALSE');
+  setConfigValue_(ss, 'TEST_NOW', '');
+}
+
+function readTable_(sh, fields) {
+  const lastRow = sh.getLastRow(), lastCol = Math.max(sh.getLastColumn(), fields.length);
+  if (lastRow < 1) return { rows: [] };
+  const values = sh.getRange(1, 1, lastRow, lastCol).getValues();
+  const header = values[0].map(h => String(h).trim());
+  const idx = {};
+  fields.forEach(([k, h]) => { idx[k] = header.indexOf(h); });
+  const rows = [];
+  for (let r = 1; r < values.length; r++) {
+    const v = values[r];
+    if (v.every(x => x === '' || x === null)) continue;
+    const o = { _row: r + 1 };
+    fields.forEach(([k]) => { o[k] = idx[k] >= 0 ? v[idx[k]] : ''; });
+    rows.push(o);
+  }
+  return { rows };
+}
+
+function writeCycle_(ctx, c) {
+  const sh = ctx.cycleSheet;
+  if (!c._row) c._row = Math.max(sh.getLastRow(), 1) + 1;
+  sh.getRange(c._row, 1, 1, CF.length).setValues([CF.map(([k]) => (c[k] === undefined || c[k] === null) ? '' : c[k])]);
+}
+function markDirty_(ctx, c) { c.updatedAt = ctx.now; if (ctx.dirty.indexOf(c) < 0) ctx.dirty.push(c); ctx.changes++; }
+function flush_(ctx) { ctx.dirty.forEach(c => writeCycle_(ctx, c)); ctx.dirty = []; }
+
+function activity_(ctx, event, c, details) {
+  ctx.actBuf.push([new Date(), ctx.now, event, c ? c.id : '', c ? c.employee : '', c ? c.taskName : '', details || '', ctx.account || '']);
+}
+function flushLogs_(ctx) {
+  if (!ctx.actBuf.length) return;
+  const sh = ctx.ss.getSheetByName(SH.ACT);
+  sh.getRange(sh.getLastRow() + 1, 1, ctx.actBuf.length, ACT_HEADERS.length).setValues(ctx.actBuf);
+  ctx.actBuf = [];
+}
+
+// ─────────────────────────────── TIME HELPERS (time-zone safe) ───────────────────────────────
+/** Real clock unless TEST_MODE is explicitly TRUE and TEST_NOW holds a valid time. */
+function getNow_(ctx) {
+  if (ctx.cfg.TEST_MODE) {
+    const v = ctx.cfg.TEST_NOW;
+    if (v instanceof Date && !isNaN(v)) return v;
+    const m = String(v || '').trim().match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?/);
+    if (m) return at_(ctx, m[1], m[2] ? hm_(ctx, m[2]) : '09:00');
+  }
+  return new Date();
+}
+function pad2_(n) { return (n < 10 ? '0' : '') + n; }
+function isDate_(v) { return Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime()); }
+function asDate_(v) { if (!v) return null; if (isDate_(v)) return v; const d = new Date(v); return isNaN(d.getTime()) ? null : d; }
+function dkey_(ctx, v) {
+  if (v === '' || v === null || v === undefined) return '';
+  if (isDate_(v)) return Utilities.formatDate(v, ctx.tz, 'yyyy-MM-dd');
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return m[1] + '-' + pad2_(+m[2]) + '-' + pad2_(+m[3]);
+  m = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})/);
+  if (m) return m[3] + '-' + pad2_(+m[2]) + '-' + pad2_(+m[1]);
+  return '';
+}
+function hm_(ctx, v, dflt) {
+  if (isDate_(v)) return Utilities.formatDate(v, ctx.tz, 'HH:mm');
+  const m = String(v === undefined || v === null ? '' : v).trim().match(/^(\d{1,2}):(\d{2})/);
+  return m ? pad2_(+m[1]) + ':' + m[2] : (dflt || '');
+}
+function at_(ctx, key, hm) { return Utilities.parseDate(key + ' ' + hm, ctx.tz, 'yyyy-MM-dd HH:mm'); }
+function dayStart_(ctx, key) { return at_(ctx, key, '00:00'); }
+function addDays_(key, n) {
+  const p = key.split('-').map(Number);
+  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + n));
+  return d.getUTCFullYear() + '-' + pad2_(d.getUTCMonth() + 1) + '-' + pad2_(d.getUTCDate());
+}
+function dow_(key) { const p = key.split('-').map(Number); return new Date(Date.UTC(p[0], p[1] - 1, p[2])).getUTCDay(); }
+function isWorkingDay_(ctx, key) { return ctx.weeklyOff.indexOf(dow_(key)) < 0 && !ctx.holidays[key]; }
+function nextWorkingDay_(ctx, key) { let k = key; for (let i = 0; i < 60; i++) { if (isWorkingDay_(ctx, k)) return k; k = addDays_(k, 1); } return key; }
+/** Adds N working hours, counting only WORK_START–WORK_END on working days (skips nights, weekly-offs, holidays). */
+function addWorkingHours_(ctx, start, hours) {
+  let remaining = Math.round(hours * 60);
+  let cur = new Date(asDate_(start).getTime());
+  const WS = ctx.cfg.WORK_START_HM, WE = ctx.cfg.WORK_END_HM;
+  for (let guard = 0; guard < 500; guard++) {
+    const key = dkey_(ctx, cur);
+    if (!isWorkingDay_(ctx, key)) { cur = at_(ctx, nextWorkingDay_(ctx, addDays_(key, 1)), WS); continue; }
+    const s = at_(ctx, key, WS), e = at_(ctx, key, WE);
+    if (cur < s) cur = s;
+    if (cur >= e) { cur = at_(ctx, nextWorkingDay_(ctx, addDays_(key, 1)), WS); continue; }
+    const avail = (e - cur) / 60000;
+    if (remaining <= avail) return new Date(cur.getTime() + remaining * 60000);
+    remaining -= avail;
+    cur = at_(ctx, nextWorkingDay_(ctx, addDays_(key, 1)), WS);
+  }
+  return cur;
+}
+function fmt_(ctx, v) { const d = asDate_(v); return d ? Utilities.formatDate(d, ctx.tz, 'EEE dd-MMM HH:mm') : ''; }
+function dur_(ms) {
+  if (!(ms > 0)) return '';
+  const m = Math.floor(ms / 60000), d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
+  return ((d ? d + 'd ' : '') + (h ? h + 'h ' : '') + (d ? '' : mm + 'm')).trim();
+}
+function nowLine_(ctx) {
+  return 'Current time: ' + Utilities.formatDate(ctx.now, ctx.tz, 'EEE dd-MMM-yyyy HH:mm') + ' (' + ctx.tz + ')' +
+    (ctx.cfg.TEST_MODE ? '   ⏱ SIMULATED CLOCK – demo mode (⚙ Comp Ops ▸ Simulated clock ▸ Switch back to the real clock)' : '   🟢 LIVE – real clock');
+}
+
+// ─────────────────────────────── SMALL UTILITIES ───────────────────────────────
+function isClosed_(c) { return CLOSED.indexOf(c.status) >= 0; }
+function isDailyCycle_(ctx, c) { const t = ctx.taskById[c.taskId]; return t ? t.every === 1 : String(c.freq).indexOf('Daily') === 0; }
+/** “Action needed” = daily cycles due today or earlier; other cycles due within LOOKAHEAD_DAYS (can be done early). Everything else is “Coming up”. */
+function isActionable_(ctx, c, horizon) { return dkey_(ctx, c.dueDate) <= (isDailyCycle_(ctx, c) ? ctx.today : horizon); }
+function isTrue_(v) { return v === true || /^(true|yes|y|1)$/i.test(String(v).trim()); }
+function byDue_(a, b) { return asDate_(a.dueAt) - asDate_(b.dueAt); }
+function groupBy_(arr, key) { const m = {}; arr.forEach(x => { (m[x[key]] = m[x[key]] || []).push(x); }); return Object.keys(m).map(k => m[k]); }
+function statusLabel_(s) {
+  return ({ 'Upcoming': '🗓 Upcoming', 'Due Today': '⏳ Due Today', 'Overdue': '⚠ Overdue', 'Escalated': '🚨 Escalated',
+    'Completed': '✅ Completed', 'Completed (Late)': '✅ Completed (Late)', 'Missed': '❌ Missed' })[s] || s;
+}
+function proofHint_(ctx, c) { const t = ctx.taskById[c.taskId]; return t ? t.proofHint : (c.proofType === PROOF.TICKET ? 'Ticket ID' : '1-line summary'); }
+function esc_(v) { return String(v === undefined || v === null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function digest_(s) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, s, Utilities.Charset.UTF_8)); }
+function sheetUrl_(ctx, name) { const sh = ctx.ss.getSheetByName(name); return ctx.ss.getUrl() + (sh ? '#gid=' + sh.getSheetId() : ''); }
+function empTab_(ctx, empName) { const e = ctx.empByName[empName]; return e ? e.tab : SH.DASH; }
+function ui_() { try { return SpreadsheetApp.getUi(); } catch (e) { return null; } }
+function toast_(msg) { try { SpreadsheetApp.getActiveSpreadsheet().toast(String(msg).slice(0, 400), 'Comp Ops', 6); } catch (e) { /* no UI */ } }
+function userEmail_(e) {
+  try { if (e && e.user && e.user.getEmail && e.user.getEmail()) return e.user.getEmail(); } catch (x) { /* ignore */ }
+  try { return Session.getActiveUser().getEmail() || ''; } catch (x) { return ''; }
+}
+function safeOwnerEmail_() { try { return Session.getEffectiveUser().getEmail() || ''; } catch (e) { return ''; } }
+/** owner@gmail.com + "manager" → owner+manager@gmail.com (all demo mail lands in the owner's inbox, clearly labelled). */
+function alias_(owner, tag) { const m = String(owner).match(/^([^@+]+)(?:\+[^@]*)?@(.+)$/); return m ? m[1] + '+' + tag + '@' + m[2] : ''; }
+function withLock_(fn) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) { toast_('Another automation run is in progress – please try again in a few seconds.'); return null; }
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+function clearViewSignatures_() {
+  const p = PropertiesService.getDocumentProperties();
+  Object.keys(p.getProperties()).forEach(k => { if (k.indexOf('viewsig_') === 0) p.deleteProperty(k); });
+}
+
+// ─────────────────────────────── SHEET BUILDERS ───────────────────────────────
+function ensureSheet_(ss, name, headers) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (headers) {
+    const cur = sh.getLastColumn() ? sh.getRange(1, 1, 1, headers.length).getValues()[0].map(String) : [];
+    const same = headers.every((h, i) => cur[i] === h);
+    if (!same) {
+      if (sh.getLastRow() > 1 && cur.some(x => x !== '')) throw new Error('Sheet "' + name + '" has data with different headers. Rename it and run setup again.');
+      sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+    }
+    sh.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#434343').setFontColor('#ffffff').setWrap(true);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+function formatTaskMaster_(ss, sh) {
+  const n = sh.getMaxRows() - 1;
+  sh.getRange(2, 7, n, 1).setNumberFormat('dd-mmm-yyyy');
+  sh.getRange(2, 8, n, 1).setNumberFormat('@');
+  sh.getRange(2, 4, n, 1).setDataValidation(SpreadsheetApp.newDataValidation().requireNumberBetween(1, 366).setCompwInvalid(false).setHelpText('1 = daily (working days), 7 = weekly, 15, 30 …').build());
+  sh.getRange(2, 5, n, 1).setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList([PROOF.TICKET, PROOF.DAILY], true).build());
+  sh.getRange(2, 3, n, 1).setDataValidation(SpreadsheetApp.newDataValidation().requireValueInRange(ss.getSheetByName(SH.EMP).getRange('A2:A'), true).build());
+  sh.getRange(2, 9, n, 1).setDataValidation(SpreadsheetApp.newDataValidation().requireCheckbox().build());   // validation only – keeps empty rows empty
+  [70, 230, 120, 90, 120, 380, 110, 90, 60, 300].forEach((w, i) => sh.setColumnWidth(i + 1, w));
+}
+function formatCycles_(sh) {
+  const n = sh.getMaxRows() - 1;
+  const col = k => CF.findIndex(f => f[0] === k) + 1;
+  ['anchor', 'dueDate'].forEach(k => sh.getRange(2, col(k), n, 1).setNumberFormat('dd-mmm-yyyy'));
+  ['dueAt', 'completedAt', 'reminderAt', 'l1At', 'ackDeadline', 'resolveDeadline', 'ackAt', 'escalatedAt', 'closureAt', 'createdAt', 'updatedAt']
+    .forEach(k => sh.getRange(2, col(k), n, 1).setNumberFormat('ddd dd-mmm-yyyy hh:mm'));
+  sh.getRange(2, col('proof'), n, 1).setNumberFormat('@');
+  sh.setFrozenColumns(1);
+}
+function protectData_(sh) {
+  try {
+    sh.getProtections(SpreadsheetApp.ProtectionType.SHEET).forEach(p => { if (p.getDescription() === DATA_TAG) p.remove(); });
+    sh.protect().setDescription(DATA_TAG).setWarningOnly(true);
+  } catch (err) { console.warn('Protection skipped on ' + sh.getName() + ': ' + err.message); }
+}
+function orderSheets_(ss) {
+  const ctx = loadCtx_({ skipCycles: true });
+  const order = [SH.HOWTO, SH.DASH].concat(ctx.employees.map(e => e.tab), [SH.TASKS, SH.EMP, SH.CONFIG, SH.HOL, SH.CYCLES, SH.ALERTS, SH.ACT, SH.TESTS]);
+  order.forEach((n, i) => { const sh = ss.getSheetByName(n); if (sh) { ss.setActiveSheet(sh); ss.moveActiveSheet(i + 1); } });
+  ss.setActiveSheet(ss.getSheetByName(SH.DASH));
+}
+function writeHowTo_(ss) {
+  const sh = ensureSheet_(ss, SH.HOWTO, null);
+  sh.clear();
+  const L = [
+    ['Company – Recurring Task Tracking, Pending Reports & Escalation'],
+    [''],
+    ['WHO WORKS WHERE'],
+    ['Employees', 'Open your own tab “My Tasks - <your name>”. Do the task, then type the Ticket ID or a short message of what was done (portal tasks), or a 1-line summary of the WhatsApp update (daily task) in the YELLOW column. That is the only update you ever make.'],
+    ['Manager', 'Open “Manager_Dashboard”. ① shows who has pending/overdue work. ② lists every alert: choose Action Taken, add a note, tick ✔ Acknowledged before the Ack-By time.'],
+    ['Admin', 'Add/modify recurring rules in “Task_Master” (Repeat Every 1 = daily on working days). People in “Employees”. Rules & SLA timings in “Config”. Holidays in “Holidays”.'],
+    [''],
+    ['WHAT HAPPENS AUTOMATICALLY'],
+    ['Clock', 'The system runs on the REAL clock (Asia/Kolkata) by default – every tab shows “🟢 LIVE – real clock”. Completions are recorded instantly; reminders, alerts and escalations are checked every 30 minutes.'],
+    ['Cycle creation', 'Every task has exactly one open cycle (daily: one per working day). When a cycle is completed, the next one is created at once and shown under “② Coming up” (daily: the next working day’s update; others: next due = previous due + interval, no drift). Unique Cycle ID = TaskID + nominal due date, so duplicates are impossible.'],
+    ['Completion', 'A valid entry stamps Completed By, Completed At, On-time?, Ticket ID/summary, Google account; closes the cycle; schedules the next. Portal tasks accept a Ticket ID OR a completion message (min 10 characters, Config DAILY_MIN_CHARS); reused Ticket IDs and too-short messages are rejected with a message.'],
+    ['Reminder', 'Employee e-mail X min before the due time (Config REMINDER_BEFORE_MIN, default 120).'],
+    ['L1 – same day', 'Due time + 30 min (L1_GRACE_MIN): ONE digest e-mail to the manager listing every pending item + overdue notice to each employee.'],
+    ['Manager action', 'Within 4 working hours (ACK_SLA_WORK_HOURS): contact employee, record Action + note, tick ✔ Acknowledged on the dashboard.'],
+    ['L2 – leadership', 'Escalates if (a) manager has not acknowledged within 4 working hours of the alert, OR (b) the task is still not done 9 working hours (≈1 working day) after its due time. Sent once per cycle; manager is cc’d.'],
+    ['Closure', 'When an alerted task is finally completed, one “Resolved” e-mail goes to the manager (+ leadership if it had been escalated).'],
+    ['No duplicates', 'Every e-mail is keyed “Cycle ID | Stage” in Alert_Log and checked before sending; a script lock prevents overlapping runs. Re-running any number of times changes nothing.'],
+    [''],
+    ['DEMO / TESTING'],
+    ['Simulated clock (optional)', 'For a quick demo you can time-travel with ⚙ Comp Ops ▸ Simulated clock (e.g. +1 hour, next working day). This sets TEST_MODE=TRUE and every tab shows a red “SIMULATED CLOCK” line. Use “Switch back to the real clock” to return to live mode.'],
+    ['Automated tests', '⚙ Comp Ops ▸ Tests ▸ Run automated test suite – replays Tests 1–8 on a simulated clock, writes PASS/FAIL evidence to Test_Log, then automatically switches back to the real clock and reloads fresh demo data (Test_Log is kept).'],
+    ['Logs', 'Cycles = full history of every occurrence. Alert_Log = every e-mail. Activity_Log = every completion / rejection / acknowledgement / run.'],
+    ['Triggers', 'Installed by setup(): onEditHandler (installable on-edit) and scheduledRun (every 30 minutes). Re-install via ⚙ Comp Ops ▸ Re-install triggers.']
+  ];
+  const rows = L.map(r => [r[0], r[1] || '']);
+  sh.getRange(1, 1, rows.length, 2).setValues(rows).setWrap(true).setVerticalAlignment('top').setFontFamily('Arial');
+  sh.getRange(1, 1).setFontSize(16).setFontWeight('bold').setFontColor('#1c4587');
+  [3, 8, 19].forEach(r => sh.getRange(r, 1, 1, 2).setBackground('#cfe2f3').setFontWeight('bold'));
+  sh.getRange(1, 1, rows.length, 1).setFontWeight('bold');
+  sh.setColumnWidth(1, 170); sh.setColumnWidth(2, 900);
+}
+
+// ─────────────────────────────── AUTOMATED TEST SUITE (Tests 1–8) ───────────────────────────────
+function runSelfTest() {
+  const ui = ui_();
+  if (ui && ui.alert('Run automated test suite?',
+    'This RESETS the demo data and replays Tests 1–8 on a simulated clock (≈1–2 min). E-mails are sent according to EMAIL_MODE. Results go to Test_Log. When it finishes, the system switches back to the REAL clock and reloads fresh demo data. Continue?',
+    ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  const res = withLock_(() => selfTestCore_());
+  if (res && ui) ui.alert('Test suite finished', res.passed + ' passed, ' + res.failed + ' failed. See the Test_Log sheet.\n\nThe system is back on the real clock.', ui.ButtonSet.OK);
+  return res;
+}
+
+function selfTestCore_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const D = resetDemoCore_();
+  let ctx0 = loadCtx_({ skipCycles: true });
+  const D1 = nextWorkingDay_(ctx0, addDays_(D, 1));
+  const D2 = nextWorkingDay_(ctx0, addDays_(D1, 1));
+  const cid = (t, k) => t + '-' + k.replace(/-/g, '');
+  const ID1 = cid('T001', D), ID2 = cid('T002', D), ID3 = cid('T003', D), ID4 = cid('T004', D), ID5 = cid('T005', addDays_(D, 3));
+  const results = [];
+  const runAt = new Date();
+  const check = (no, name, expected, actual, pass) => {
+    results.push([runAt, no, name, String(ss.getSheetByName(SH.CONFIG) ? readConfig_(ss).TEST_NOW : ''), expected, String(actual), pass ? 'PASS' : 'FAIL']);
+  };
+  const run = () => coreAutomation_({ source: 'self-test', views: 'none' });
+  const snap = () => loadCtx_();
+  const at = (k, hm) => setSimNow_(k + ' ' + hm);
+  const alertRows = () => { const sh = ss.getSheetByName(SH.ALERTS); return sh.getLastRow() > 1 ? sh.getRange(2, 1, sh.getLastRow() - 1, ALERT_HEADERS.length).getValues() : []; };
+  const alertsFor = (id, stage) => alertRows().filter(r => r[4] === id && r[3] === stage);
+  const actRows = () => { const sh = ss.getSheetByName(SH.ACT); return sh.getLastRow() > 1 ? sh.getRange(2, 1, sh.getLastRow() - 1, ACT_HEADERS.length).getValues() : []; };
+  const counts = s => ({ cycles: s.cycles.length, alerts: alertRows().length, completions: actRows().filter(r => r[2] === 'COMPLETED').length });
+
+  // Day 1, 09:00 – first run of the day
+  at(D, '09:00'); run();
+  let s = snap();
+  const openedToday = [ID1, ID2, ID3, ID4].every(id => s.cycleById[id] && s.cycleById[id].status === ST.DUE);
+  check('Setup', 'First run opens the cycles that are due', '4 cycles “Due Today” + T005 “Upcoming”',
+    s.cycles.map(c => c.id + '=' + c.status).join(', '), openedToday && s.cycleById[ID5] && s.cycleById[ID5].status === ST.UPCOMING && s.cycles.length === 5);
+
+  // Test 8a – same time, run twice more
+  let before = counts(s); run(); run(); let after = counts(snap());
+  check(8, 'Running the automation 3× at the same time creates nothing new', JSON.stringify(before), JSON.stringify(after), JSON.stringify(before) === JSON.stringify(after));
+
+  // Test 2 + Test 1 – Employee B completes the 7-day task from their own tab
+  at(D, '10:00');
+  simulateEntry_('Employee B', ID2, 'tkt-10021');
+  s = snap();
+  let c2 = s.cycleById[ID2];
+  check(2, 'Employee enters Ticket ID once in “My Tasks - Employee B”', 'Completed, TKT-10021, Completed By = Employee B, timestamp, on time',
+    [c2.status, c2.proof, c2.completedBy, fmt_(s, c2.completedAt), c2.onTime].join(' | '),
+    c2.status === ST.DONE && c2.proof === 'TKT-10021' && c2.completedBy === 'Employee B' && !!c2.completedAt && c2.onTime === 'Yes');
+  const next2 = s.cycleById[cid('T002', addDays_(D, 7))];
+  check(1, '7-day cycle closes and next cycle is created automatically', 'New cycle ' + cid('T002', addDays_(D, 7)) + ' (#2) due ' + nextWorkingDay_(s, addDays_(D, 7)) + ', Upcoming',
+    next2 ? next2.id + ' #' + next2.cycleNo + ' due ' + dkey_(s, next2.dueDate) + ' ' + next2.status : 'not created',
+    !!next2 && next2.cycleNo === 2 && dkey_(s, next2.dueDate) === nextWorkingDay_(s, addDays_(D, 7)) && next2.status === ST.UPCOMING);
+  rebuildDashboard_(s, true);
+  const dash = ss.getSheetByName(SH.DASH).getDataRange().getValues();
+  const bRow = dash.find(r => r[0] === 'Employee B' && r[DASH_COL.TYPE - 1] === 'SUM');
+  check(2, 'Manager Dashboard reflects the update with no second entry', 'Employee B → Completed (30d) = 1', bRow ? 'Completed (30d) = ' + bRow[6] : 'row missing', !!bRow && String(bRow[6]) === '1');
+  const bTab = ss.getSheetByName(EMP_TAB_PREFIX + 'Employee B').getDataRange().getValues();
+  check(1, 'Next cycle visible to the employee under “Coming up”', 'Row ' + (next2 ? next2.id : '') + ' with type LATER', bTab.some(r => next2 && r[0] === next2.id && r[EMP_COL.TYPE - 1] === 'LATER') ? 'present' : 'absent',
+    bTab.some(r => next2 && r[0] === next2.id && r[EMP_COL.TYPE - 1] === 'LATER'));
+
+  // Test 8b – duplicate work protections
+  at(D, '10:05');
+  const r5 = simulateEntry_('Employee B', ID5, 'TKT-10021');
+  s = snap();
+  check(8, 'Re-using an already-recorded Ticket ID on another cycle is rejected', ID5 + ' stays open + rejection message', s.cycleById[ID5].status + ' | ' + r5,
+    !isClosed_(s.cycleById[ID5]) && /already recorded/.test(r5));
+  run(); run(); s = snap();
+  check(8, 'Re-running after completion does not duplicate the next cycle', 'T002 has exactly 2 cycles, 1 open', s.cycles.filter(c => c.taskId === 'T002').length + ' cycles, ' + s.cycles.filter(c => c.taskId === 'T002' && !isClosed_(c)).length + ' open',
+    s.cycles.filter(c => c.taskId === 'T002').length === 2 && s.cycles.filter(c => c.taskId === 'T002' && !isClosed_(c)).length === 1);
+
+  // Test 3 – daily task (no ticket)
+  at(D, '10:30');
+  const r1 = simulateEntry_('Employee A', ID1, 'done');
+  s = snap();
+  check(3, 'Vague daily confirmation (“done”) is rejected', 'Stays open + message asking for a summary', s.cycleById[ID1].status + ' | ' + r1, !isClosed_(s.cycleById[ID1]) && /summary/.test(r1));
+  simulateEntry_('Employee A', ID1, 'Posted 10:25 ops update in Comp Ops WhatsApp group – 42 orders dispatched, 3 delayed (courier)');
+  s = snap();
+  const c1 = s.cycleById[ID1];
+  check(3, 'Daily update recorded with summary, who and when', 'Completed, on time, by Employee A, summary stored',
+    [c1.status, c1.onTime, c1.completedBy, String(c1.proof).slice(0, 40) + '…'].join(' | '), c1.status === ST.DONE && c1.onTime === 'Yes' && c1.completedBy === 'Employee A');
+  const aTab = ss.getSheetByName(EMP_TAB_PREFIX + 'Employee A').getDataRange().getValues();
+  const nextDaily = cid('T001', D1);
+  check(1, 'After the daily update is done, the next working day’s update appears under “Coming up”', nextDaily + ' Upcoming, type LATER',
+    (s.cycleById[nextDaily] ? s.cycleById[nextDaily].status : 'missing') + ' | ' + (aTab.some(r => r[0] === nextDaily && r[EMP_COL.TYPE - 1] === 'LATER') ? 'in Coming up' : 'not in Coming up'),
+    !!s.cycleById[nextDaily] && s.cycleById[nextDaily].status === ST.UPCOMING && aTab.some(r => r[0] === nextDaily && r[EMP_COL.TYPE - 1] === 'LATER'));
+
+  // Reminder before cut-off
+  at(D, '15:30'); run(); s = snap();
+  check(4, 'Employees get a reminder 2 h before the 17:00 cut-off (pre-alert)', 'Reminder stamped for ' + ID3 + ' and ' + ID4,
+    'T003: ' + fmt_(s, s.cycleById[ID3].reminderAt) + ' / T004: ' + fmt_(s, s.cycleById[ID4].reminderAt), !!s.cycleById[ID3].reminderAt && !!s.cycleById[ID4].reminderAt);
+
+  // Test 4 – same-day manager alert
+  at(D, '17:45'); run(); s = snap();
+  const l1a = alertsFor(ID3, 'L1'), l1b = alertsFor(ID4, 'L1');
+  check(4, 'Same-day manager e-mail lists the pending employee/task', 'L1 for T003 (Employee C) and T004 (Employee D) sent on ' + D,
+    'T003 L1: ' + fmt_(s, s.cycleById[ID3].l1At) + ' [' + (l1a[0] ? l1a[0][10] : '-') + '], T004 L1: ' + fmt_(s, s.cycleById[ID4].l1At),
+    dkey_(s, s.cycleById[ID3].l1At) === D && dkey_(s, s.cycleById[ID4].l1At) === D && l1a.length === 1 && l1b.length === 1);
+  check(4, 'Completed tasks are NOT in the alert', 'No L1 for ' + ID1 + ' / ' + ID2, alertsFor(ID1, 'L1').length + alertsFor(ID2, 'L1').length + ' alerts', alertsFor(ID1, 'L1').length + alertsFor(ID2, 'L1').length === 0);
+
+  // Test 8c – repeated runs do not re-send
+  run(); at(D, '18:45'); run(); s = snap();
+  check(8, 'Repeated runs (17:45 ×2, 18:45) send no duplicate manager alerts', '1 L1 row per cycle', 'T003: ' + alertsFor(ID3, 'L1').length + ', T004: ' + alertsFor(ID4, 'L1').length,
+    alertsFor(ID3, 'L1').length === 1 && alertsFor(ID4, 'L1').length === 1);
+
+  // Test 5 – manager acknowledgement
+  at(D, '18:50');
+  const m1 = simulateAck_(ID3, { ack: true });
+  s = snap();
+  check(5, 'Tick without choosing an action is rejected', 'Not acknowledged + message', String(s.cycleById[ID3].acked) + ' | ' + m1, !isTrue_(s.cycleById[ID3].acked) && /Action Taken/.test(m1));
+  simulateAck_(ID3, { action: MANAGER_ACTIONS[2] });
+  simulateAck_(ID3, { note: 'Spoke to Employee C – portal was down, ticket will be raised 10 AM tomorrow' });
+  simulateAck_(ID3, { ack: true });
+  s = snap();
+  const c3 = s.cycleById[ID3];
+  check(5, 'Manager acknowledgement captured (when, by whom, action, note)', 'Acknowledged + action + note + timestamp',
+    [c3.acked, c3.ackAction, c3.ackNote.slice(0, 30) + '…', fmt_(s, c3.ackAt)].join(' | '), isTrue_(c3.acked) && c3.ackAction === MANAGER_ACTIONS[2] && !!c3.ackAt);
+
+  // Next working day 09:00
+  at(D1, '09:00'); run(); s = snap();
+  check(1, 'Daily task opens a fresh cycle on the next working day automatically', cid('T001', D1) + ' Due Today', s.cycleById[cid('T001', D1)] ? s.cycleById[cid('T001', D1)].status : 'missing',
+    !!s.cycleById[cid('T001', D1)] && s.cycleById[cid('T001', D1)].status === ST.DUE);
+  check(6, 'No escalation before any deadline has passed', 'T004 not escalated yet (ack deadline ' + fmt_(s, s.cycleById[ID4].ackDeadline) + ')', s.cycleById[ID4].escalatedAt ? 'escalated' : 'not escalated', !s.cycleById[ID4].escalatedAt);
+
+  // Employee C completes late → system knows the alerted task got done
+  at(D1, '10:30'); simulateEntry_('Employee C', ID3, 'TKT-20077');
+  at(D1, '11:00'); run(); s = snap();
+  const c3b = s.cycleById[ID3];
+  check(5, 'System records that the acknowledged task was completed afterwards', 'Completed (Late) + “Resolved” notice sent, not escalated',
+    [c3b.status, 'closure ' + fmt_(s, c3b.closureAt), 'escalated: ' + (c3b.escalatedAt ? 'yes' : 'no')].join(' | '), c3b.status === ST.LATE && !!c3b.closureAt && !c3b.escalatedAt);
+
+  // Test 6 – leadership escalation (manager never acknowledged T004)
+  at(D1, '13:00'); run(); s = snap();
+  const c4 = s.cycleById[ID4];
+  check(6, 'Unacknowledged pending task is escalated to leadership', 'L2 sent – reason: manager did not acknowledge in 4 working hours',
+    fmt_(s, c4.escalatedAt) + ' | ' + c4.escReason, !!c4.escalatedAt && /acknowledge/.test(c4.escReason) && c4.status === ST.ESCALATED);
+
+  // Test 8d – escalation not repeated, even after the resolve deadline passes too
+  run(); at(D1, '17:30'); run(); s = snap();
+  check(8, 'Escalation e-mail sent once only (re-runs + resolve deadline passing)', '1 L2 row for ' + ID4, alertsFor(ID4, 'L2').length + ' L2 row(s)', alertsFor(ID4, 'L2').length === 1);
+
+  // Test 6b – daily task not done by next working day → escalated, then closed as Missed
+  at(D2, '11:30'); run(); s = snap();
+  const cd = s.cycleById[cid('T001', D1)];
+  check(6, 'Unattended daily update (not done, alert not acknowledged) → escalated, then closed as Missed next day', 'Escalated once + status Missed',
+    [cd.status, 'escalated ' + fmt_(s, cd.escalatedAt), cd.escReason, alertsFor(cd.id, 'L2').length + ' L2 row'].join(' | '),
+    cd.status === ST.MISSED && !!cd.escalatedAt && alertsFor(cd.id, 'L2').length === 1);
+
+  // Test 7 – SLA configuration in force
+  const cfg = s.cfg;
+  check(7, 'SLA rules in force (see Config)', 'Reminder −' + cfg.REMINDER_BEFORE_MIN + 'm · L1 +' + cfg.L1_GRACE_MIN + 'm same day · Ack ≤' + cfg.ACK_SLA_WORK_HOURS + ' wh · Resolve ≤' + cfg.RESOLVE_SLA_WORK_HOURS + ' wh',
+    'Ack deadline T004 = ' + fmt_(s, s.cycleById[ID4].ackDeadline) + '; resolve deadline = ' + fmt_(s, s.cycleById[ID4].resolveDeadline), true);
+
+  // Test 8 – global integrity
+  const ids = s.cycles.map(c => c.id), keys = alertRows().map(r => r[2]);
+  const compl = actRows().filter(r => r[2] === 'COMPLETED').map(r => r[3]);
+  check(8, 'Global integrity: unique cycles, unique alert keys, one completion per cycle', 'No duplicates',
+    ids.length + ' cycles / ' + keys.length + ' alert rows / ' + compl.length + ' completions',
+    new Set(ids).size === ids.length && new Set(keys).size === keys.length && new Set(compl).size === compl.length);
+
+  // write results
+  const tsh = ss.getSheetByName(SH.TESTS);
+  if (tsh.getLastRow() > 1) tsh.getRange(2, 1, tsh.getLastRow() - 1, TEST_HEADERS.length).clearContent();
+  tsh.getRange(2, 1, results.length, TEST_HEADERS.length).setValues(results);
+  results.forEach((r, i) => tsh.getRange(i + 2, 7).setBackground(r[6] === 'PASS' ? '#d9ead3' : '#f4cccc'));
+
+  // back to LIVE: real clock + fresh demo data (Test_Log is kept as evidence).
+  // Simulated test cycles are cleared so the real-clock scheduler never acts on them.
+  resetDemoCore_({ keepTests: true });
+  coreAutomation_({ source: 'post-test reset (real clock)', force: true });
+  const passed = results.filter(r => r[6] === 'PASS').length;
+  return { passed, failed: results.length - passed, results };
+}
+
+/** Types a value into an employee's yellow cell exactly like a person would, then fires the same edit handler. */
+function simulateEntry_(empName, cycleId, value) {
+  const ctx = loadCtx_();
+  const emp = ctx.empByName[empName];
+  rebuildEmployeeTab_(ctx, emp, true);
+  const sh = ctx.ss.getSheetByName(emp.tab);
+  const vals = sh.getRange(1, 1, sh.getLastRow(), EMP_COL.WIDTH).getValues();
+  const r = vals.findIndex(v => v[0] === cycleId && v[EMP_COL.TYPE - 1] === 'PENDING');
+  if (r < 0) return 'row not found';
+  const rng = sh.getRange(r + 1, EMP_COL.ENTRY);
+  rng.setValue(value);
+  handleEditCore_({ range: rng, source: ctx.ss, value: String(value) }, empName + ' (self-test)');
+  const after = sh.getRange(1, 1, sh.getLastRow(), EMP_COL.WIDTH).getValues();
+  return String(after[3][0]);   // banner row = message the employee sees
+}
+/** Edits the manager's acknowledgement cells on the dashboard, then fires the same edit handler. */
+function simulateAck_(cycleId, change) {
+  const ctx = loadCtx_();
+  rebuildDashboard_(ctx, true);
+  const sh = ctx.ss.getSheetByName(SH.DASH);
+  const vals = sh.getRange(1, 1, sh.getLastRow(), DASH_COL.WIDTH).getValues();
+  const r = vals.findIndex(v => v[0] === cycleId && v[DASH_COL.TYPE - 1] === 'ACK');
+  if (r < 0) return 'row not found';
+  let col, val;
+  if ('action' in change) { col = DASH_COL.ACTION; val = change.action; }
+  else if ('note' in change) { col = DASH_COL.NOTE; val = change.note; }
+  else { col = DASH_COL.ACK; val = change.ack; }
+  const rng = sh.getRange(r + 1, col);
+  rng.setValue(val);
+  handleEditCore_({ range: rng, source: ctx.ss, value: String(val) }, 'manager (self-test)');
+  const after = sh.getRange(1, 1, sh.getLastRow(), DASH_COL.WIDTH).getValues();
+  const row = after.find(v => v[0] === cycleId && v[DASH_COL.TYPE - 1] === 'ACK');
+  return row ? String(row[DASH_COL.MSG - 1]) : '';
+}
+
+/** Test 8 helper for a live demo: snapshot → run 3× → compare. */
+function menuIdempotencyCheck() {
+  withLock_(() => {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const cnt = () => {
+      const c = loadCtx_();
+      const a = ss.getSheetByName(SH.ALERTS).getLastRow() - 1;
+      const act = ss.getSheetByName(SH.ACT);
+      const comp = act.getLastRow() > 1 ? act.getRange(2, 3, act.getLastRow() - 1, 1).getValues().filter(r => r[0] === 'COMPLETED').length : 0;
+      return { cycles: c.cycles.length, open: c.cycles.filter(x => !isClosed_(x)).length, emails: a, completions: comp, now: fmt_(c, c.now) };
+    };
+    coreAutomation_({ source: 'idempotency-check' });          // settle anything legitimately due right now
+    const b = cnt();
+    coreAutomation_({ source: 'idempotency-check', force: true });
+    coreAutomation_({ source: 'idempotency-check', force: true });
+    coreAutomation_({ source: 'idempotency-check', force: true });
+    const a = cnt();
+    const pass = a.cycles === b.cycles && a.open === b.open && a.emails === b.emails && a.completions === b.completions;
+    const tsh = ss.getSheetByName(SH.TESTS);
+    tsh.getRange(tsh.getLastRow() + 1, 1, 1, TEST_HEADERS.length).setValues([[new Date(), 8, 'Manual idempotency check – automation run 3× more', b.now, JSON.stringify(b), JSON.stringify(a), pass ? 'PASS' : 'FAIL']]);
+    const ui = ui_();
+    if (ui) ui.alert('Idempotency check', 'Before: ' + JSON.stringify(b) + '\nAfter 3 runs: ' + JSON.stringify(a) + '\n\nLogged to Test_Log.', ui.ButtonSet.OK);
+  });
+}
+

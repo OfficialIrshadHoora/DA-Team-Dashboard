@@ -1,0 +1,6 @@
+{
+  "name": "Hoora Technologies — Team Task & TAT Tracker",
+  "description": "Hoora Technologies team task management with Admin allotment, Resource self-tasks, TAT tracking, improvement metrics, and individual performance reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

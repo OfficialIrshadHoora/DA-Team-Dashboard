@@ -1,0 +1,112 @@
+{
+  "entities": {
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Public workspace profile for an Admin or Resource at Hoora Technologies (no PII).",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "resource"] },
+        "designation": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "linkedUid": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "role", "designation", "linkedUid", "active", "createdAt", "updatedAt"]
+    },
+    "MemberContact": {
+      "title": "MemberContact",
+      "description": "Isolated PII contact email for a team member, readable only by Admin or the member themselves.",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "linkedUid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["memberId", "linkedUid", "email", "updatedAt"]
+    },
+    "UserLink": {
+      "title": "UserLink",
+      "description": "Trusted RBAC mapping from Firebase Auth UID to workspace role and memberId.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin", "resource"] },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "memberId", "role", "displayName", "createdAt", "updatedAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Shared team task with Admin allotment vs Resource self-initiative, TAT deadline, status, and improvement notes.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "taskCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "taskType": { "type": "string", "enum": ["daily", "regular", "bigger"] },
+        "source": { "type": "string", "enum": ["allotted", "direct_team", "self_initiative"] },
+        "status": { "type": "string", "enum": ["allotted", "in_progress", "pending", "completed"] },
+        "assigneeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "assigneeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "allottedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tatLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "tatDeadlineMs": { "type": "number" },
+        "updateNote": { "type": "string", "maxLength": 500 },
+        "delayReason": { "type": "string", "maxLength": 200 },
+        "improvementNote": { "type": "string", "maxLength": 500 },
+        "completedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId",
+        "taskCode",
+        "title",
+        "description",
+        "taskType",
+        "source",
+        "status",
+        "assigneeId",
+        "assigneeName",
+        "allottedByName",
+        "createdByUid",
+        "tatLabel",
+        "tatDeadlineMs",
+        "updateNote",
+        "delayReason",
+        "improvementNote",
+        "completedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/members/{memberId}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Public roster of Hoora Technologies team members (Irshad, Kunal, Jui, Monika, and future joiners)."
+    },
+    "/memberContacts/{memberId}": {
+      "schema": { "$ref": "#/entities/MemberContact" },
+      "description": "PII-isolated email contacts for team members."
+    },
+    "/userLinks/{uid}": {
+      "schema": { "$ref": "#/entities/UserLink" },
+      "description": "RBAC mapping between Firebase Auth UID and workspace member role."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "All team tasks visible to verified Hoora Technologies members."
+    }
+  }
+}

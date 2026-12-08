@@ -1,0 +1,267 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdminEmail() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'md.irshad@hoora.me' ||
+        request.auth.token.email == 'irshad.hoora@gmail.com'
+      );
+    }
+
+    function isAdmin() {
+      return isAdminEmail() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/userLinks/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isHooraMember() {
+      return isVerifiedUser() && (
+        isAdmin() ||
+        exists(/databases/$(database)/documents/userLinks/$(request.auth.uid))
+      );
+    }
+
+    function myMemberId() {
+      return get(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.memberId;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll([
+        'workspaceId', 'name', 'role', 'designation', 'linkedUid', 'active', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'workspaceId', 'name', 'role', 'designation', 'linkedUid', 'active', 'createdAt', 'updatedAt'
+      ]) &&
+      data.workspaceId == 'hoora-tech' &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      data.role in ['admin', 'resource'] &&
+      data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 100 &&
+      data.linkedUid is string && data.linkedUid.size() <= 128 &&
+      data.active is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data) {
+      return data.keys().hasAll(['memberId', 'linkedUid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['memberId', 'linkedUid', 'email', 'updatedAt']) &&
+        data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128 &&
+        data.linkedUid is string && data.linkedUid.size() <= 128 &&
+        data.email is string && data.email.size() <= 200 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserLink(data) {
+      return data.keys().hasAll([
+        'uid', 'workspaceId', 'memberId', 'role', 'displayName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'workspaceId', 'memberId', 'role', 'displayName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+      data.workspaceId == 'hoora-tech' &&
+      data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128 &&
+      data.role in ['admin', 'resource'] &&
+      data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll([
+        'workspaceId', 'taskCode', 'title', 'description', 'taskType', 'source', 'status',
+        'assigneeId', 'assigneeName', 'allottedByName', 'createdByUid',
+        'tatLabel', 'tatDeadlineMs', 'updateNote', 'delayReason', 'improvementNote',
+        'completedAtMs', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'workspaceId', 'taskCode', 'title', 'description', 'taskType', 'source', 'status',
+        'assigneeId', 'assigneeName', 'allottedByName', 'createdByUid',
+        'tatLabel', 'tatDeadlineMs', 'updateNote', 'delayReason', 'improvementNote',
+        'completedAtMs', 'createdAt', 'updatedAt'
+      ]) &&
+      data.workspaceId == 'hoora-tech' &&
+      data.taskCode is string && data.taskCode.size() >= 1 && data.taskCode.size() <= 32 &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+      data.description is string && data.description.size() <= 1000 &&
+      data.taskType in ['daily', 'regular', 'bigger'] &&
+      data.source in ['allotted', 'direct_team', 'self_initiative'] &&
+      data.status in ['allotted', 'in_progress', 'pending', 'completed'] &&
+      data.assigneeId is string && data.assigneeId.size() >= 1 && data.assigneeId.size() <= 128 &&
+      data.assigneeName is string && data.assigneeName.size() >= 1 && data.assigneeName.size() <= 100 &&
+      data.allottedByName is string && data.allottedByName.size() >= 1 && data.allottedByName.size() <= 100 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      data.tatLabel is string && data.tatLabel.size() >= 1 && data.tatLabel.size() <= 60 &&
+      data.tatDeadlineMs is number && data.tatDeadlineMs > 0 &&
+      data.updateNote is string && data.updateNote.size() <= 500 &&
+      data.delayReason is string && data.delayReason.size() <= 200 &&
+      data.improvementNote is string && data.improvementNote.size() <= 500 &&
+      data.completedAtMs is number && data.completedAtMs >= 0 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Team Roster (non-PII display profiles)
+    match /members/{memberId} {
+      allow get: if isValidId(memberId) && isVerifiedUser() && (resource == null || existing().workspaceId == 'hoora-tech');
+      allow list: if isVerifiedUser() && resource.data.workspaceId == 'hoora-tech';
+      allow create: if isValidId(memberId) && isValidMember(incoming()) &&
+        incoming().createdAt == request.time && incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isVerifiedUser() &&
+            memberId == 'mem_' + request.auth.uid &&
+            incoming().role == 'resource' &&
+            incoming().linkedUid == request.auth.uid
+          )
+        );
+      allow update: if isValidId(memberId) && isValidMember(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isVerifiedUser() &&
+            existing().linkedUid == '' &&
+            existing().role == 'resource' &&
+            incoming().role == 'resource' &&
+            incoming().linkedUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(memberId) && isAdmin();
+    }
+
+    // PII-Isolated Member Contact Emails
+    match /memberContacts/{memberId} {
+      allow get: if isValidId(memberId) && isVerifiedUser() && (
+        isAdmin() || (
+          resource != null && (
+            existing().linkedUid == request.auth.uid ||
+            existing().email == request.auth.token.email
+          )
+        )
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() ||
+        resource.data.linkedUid == request.auth.uid ||
+        resource.data.email == request.auth.token.email
+      );
+      allow create: if isValidId(memberId) && isValidContact(incoming()) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isVerifiedUser() &&
+            memberId == 'mem_' + request.auth.uid &&
+            incoming().memberId == memberId &&
+            incoming().linkedUid == request.auth.uid &&
+            incoming().email == request.auth.token.email
+          )
+        );
+      allow update: if isValidId(memberId) && isValidContact(incoming()) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isVerifiedUser() &&
+            existing().email == request.auth.token.email &&
+            incoming().linkedUid == request.auth.uid &&
+            incoming().email == existing().email &&
+            incoming().memberId == existing().memberId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(memberId) && isAdmin();
+    }
+
+    // Trusted RBAC User Links
+    match /userLinks/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isAdmin());
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isValidId(uid) && isVerifiedUser() && isValidUserLink(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/members/$(incoming().memberId)) && (
+          isAdmin() || (
+            request.auth.uid == uid &&
+            incoming().role == 'resource'
+          )
+        );
+      allow update: if isValidId(uid) && isAdmin() && isValidUserLink(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // Shared Hoora Technologies Tasks (everyone in team can read; RBAC governs allotment & updates)
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && isHooraMember() && (resource == null || existing().workspaceId == 'hoora-tech');
+      allow list: if isHooraMember() && resource.data.workspaceId == 'hoora-tech';
+      allow create: if isValidId(taskId) && isHooraMember() && isValidTask(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/members/$(incoming().assigneeId)) && (
+          isAdmin() || (
+            incoming().source in ['direct_team', 'self_initiative'] &&
+            incoming().assigneeId == myMemberId()
+          )
+        );
+      allow update: if isValidId(taskId) && isHooraMember() && isValidTask(incoming()) &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().assigneeId == myMemberId() &&
+            incoming().assigneeId == existing().assigneeId &&
+            incoming().source == existing().source && (
+              (
+                existing().source != 'allotted' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'title', 'description', 'taskType', 'status', 'updateNote',
+                  'delayReason', 'improvementNote', 'completedAtMs',
+                  'tatLabel', 'tatDeadlineMs', 'updatedAt'
+                ])
+              ) || (
+                existing().source == 'allotted' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'updateNote', 'delayReason', 'improvementNote',
+                  'completedAtMs', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isValidId(taskId) && isHooraMember() && (
+        isAdmin() || (
+          existing().createdByUid == request.auth.uid &&
+          existing().source != 'allotted'
+        )
+      );
+    }
+  }
+}
